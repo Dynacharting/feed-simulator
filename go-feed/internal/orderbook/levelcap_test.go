@@ -32,7 +32,7 @@ func TestRestingOrdersBounded(t *testing.T) {
 			for _, m := range init {
 				wire.apply(t, m)
 			}
-			peak, ageOuts := 0, 0
+			peak, deletes := 0, 0
 			for i := 1; i <= steps; i++ {
 				price += float64((i%7)-3) * 0.01
 				if price < 1 {
@@ -57,11 +57,11 @@ func TestRestingOrdersBounded(t *testing.T) {
 						}
 					}
 				}
-				ageOuts += countDeletes(msgs)
+				deletes += countDeletes(msgs)
 			}
 			assertWireMatchesBook(t, wire, b)
-			t.Logf("%s: %d steps, peak %d resting orders (bound %d), final %d, %d D messages",
-				tc.name, steps, peak, MaxRestingOrders, b.OrderCount(), ageOuts)
+			t.Logf("%s: %d steps, peak %d resting orders (bound %d), final %d, %d D messages of all kinds",
+				tc.name, steps, peak, MaxRestingOrders, b.OrderCount(), deletes)
 		})
 	}
 }

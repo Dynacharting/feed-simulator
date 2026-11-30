@@ -16,7 +16,8 @@ const (
 	// MaxRestingOrders, so every ITCH consumer's per-order state is bounded
 	// too. The Book itself does not enforce it (RestoreOrder must load a
 	// persisted snapshot as-is); a restored over-full level converges to the
-	// cap on its next add.
+	// cap on its next add or replace, so the bound holds once restored levels
+	// have seen one.
 	MaxOrdersPerLevel = 12
 
 	// MaxRestingOrders is the documented bound on a symbol's resting orders.
