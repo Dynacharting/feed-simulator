@@ -364,6 +364,11 @@ func (s *Simulator) doReplace(currentPrice float64) []itch.Message {
 	for _, e := range evicted {
 		msgs = append(msgs, itch.Message{Type: itch.MsgOrderDelete, StockLocate: s.locateCode, OrderRef: e.ID})
 	}
+	// A replace joins a level just as an add does, so it is held to the same
+	// per-level cap — unless the replacement was itself trimmed off.
+	if s.book.GetOrder(newOrder.ID) != nil {
+		msgs = append(msgs, s.ageOut(newOrder)...)
+	}
 	return msgs
 }
 
