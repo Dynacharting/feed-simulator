@@ -225,6 +225,38 @@ func (s *Simulator) addMsgs(o *Order, evicted []*Order) []itch.Message {
 	if !selfEvicted {
 		// Add appears before the eviction it caused.
 		msgs = append([]itch.Message{s.makeAddOrderMsg(o)}, msgs...)
+		msgs = append(msgs, s.ageOut(o)...)
+	}
+	return msgs
+}
+
+// ageOut enforces MaxOrdersPerLevel on the level o just joined: while that
+// level holds more than the cap, its oldest order is pulled from the book and
+// published as an OrderDelete. o itself and orders owned by a running regime
+// (isRegimeOrder) are never chosen; with at most three regime orders resting
+// at once (two iceberg slices, one large order) and a cap well above that, an
+// eligible victim always exists. It loops rather than removing one order so a
+// level restored over the cap from an older snapshot converges on its first
+// add.
+func (s *Simulator) ageOut(o *Order) []itch.Message {
+	orders := s.book.ordersAt(o.Side, o.Price)
+	excess := len(orders) - MaxOrdersPerLevel
+	if excess <= 0 {
+		return nil
+	}
+	var msgs []itch.Message
+	for _, v := range orders {
+		if excess == 0 {
+			break
+		}
+		if v.ID == o.ID || s.isRegimeOrder(v.ID) {
+			continue
+		}
+		if s.book.RemoveOrder(v.ID) == nil {
+			continue
+		}
+		msgs = append(msgs, itch.Message{Type: itch.MsgOrderDelete, StockLocate: s.locateCode, OrderRef: v.ID})
+		excess--
 	}
 	return msgs
 }
@@ -331,6 +363,11 @@ func (s *Simulator) doReplace(currentPrice float64) []itch.Message {
 	// its level was the one trimmed) so a wire-built book does not keep them.
 	for _, e := range evicted {
 		msgs = append(msgs, itch.Message{Type: itch.MsgOrderDelete, StockLocate: s.locateCode, OrderRef: e.ID})
+	}
+	// A replace joins a level just as an add does, so it is held to the same
+	// per-level cap — unless the replacement was itself trimmed off.
+	if s.book.GetOrder(newOrder.ID) != nil {
+		msgs = append(msgs, s.ageOut(newOrder)...)
 	}
 	return msgs
 }

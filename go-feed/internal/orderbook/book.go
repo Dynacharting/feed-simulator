@@ -6,8 +6,21 @@ import (
 )
 
 const (
-	MaxLevels     = 10 // 10 bid levels, 10 ask levels
+	MaxLevels      = 10 // 10 bid levels, 10 ask levels
 	OrdersPerLevel = 3  // initial orders per level
+
+	// MaxOrdersPerLevel caps the resting orders on one price level. The
+	// Simulator enforces it (Simulator.ageOut): an add or replace that pushes a
+	// level past the cap ages out that level's oldest orders and publishes each
+	// as an OrderDelete. With MaxLevels, it bounds a symbol's resting orders at
+	// MaxRestingOrders, so every ITCH consumer's per-order state is bounded
+	// too. The Book itself does not enforce it (RestoreOrder must load a
+	// persisted snapshot as-is); a restored over-full level converges to the
+	// cap on its next add.
+	MaxOrdersPerLevel = 12
+
+	// MaxRestingOrders is the documented bound on a symbol's resting orders.
+	MaxRestingOrders = 2 * MaxLevels * MaxOrdersPerLevel
 )
 
 // PriceLevel holds orders at a single price point.
@@ -251,6 +264,23 @@ func (b *Book) RandomAskOrder(idx int) *Order {
 				return o
 			}
 			count++
+		}
+	}
+	return nil
+}
+
+// ordersAt returns a copy of the orders resting at price on side, oldest
+// (highest time priority) first, or nil when there is no such level.
+func (b *Book) ordersAt(side Side, price float64) []*Order {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	levels := b.Bids
+	if side == SideSell {
+		levels = b.Asks
+	}
+	for _, l := range levels {
+		if l.Price == price {
+			return append([]*Order(nil), l.Orders...)
 		}
 	}
 	return nil
