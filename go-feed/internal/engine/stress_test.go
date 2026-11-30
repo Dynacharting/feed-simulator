@@ -86,12 +86,29 @@ func TestPhaseTransitions(t *testing.T) {
 	rng := NewRNG(42)
 	cfg := DefaultStressConfig()
 	sc := NewStressController(rng, cfg)
-	// Override phase duration to force transitions
-	sc.phaseDuration = time.Nanosecond
 
 	seen := make(map[StressPhase]bool)
 	for i := 0; i < 100000; i++ {
+		// Force a transition on every tick. This must be re-applied each
+		// time: updatePhase() resets phaseDuration to 5-120s on every
+		// transition, so setting it once only forces the first one.
+		sc.phaseDuration = 0
 		sc.Tick()
+
+		// A forced transition must land in the band of the current intensity.
+		var want StressPhase
+		switch in := sc.Intensity(); {
+		case in < 0.3:
+			want = PhaseCalm
+		case in < 0.7:
+			want = PhaseActive
+		default:
+			want = PhaseBurst
+		}
+		if sc.Phase() != want {
+			t.Fatalf("tick %d: intensity %.3f gave phase %s, want %s", i, sc.Intensity(), sc.Phase(), want)
+		}
+
 		seen[sc.Phase()] = true
 		if len(seen) == 3 {
 			return // saw all phases
