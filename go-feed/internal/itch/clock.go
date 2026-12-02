@@ -1,56 +1,110 @@
 package itch
 
-import "sync"
+import (
+	"sync"
+	"time"
+)
 
-// Clock assigns per-message ITCH timestamps (nanoseconds since midnight UTC).
+// Clock assigns per-message ITCH timestamps (nanoseconds since midnight UTC)
+// and keeps the session date those timestamps count from.
 //
 // Every message gets its own timestamp, strictly greater than the previous
 // one stamped by this Clock — except that adjacent messages sharing a non-zero
 // ExecGroup (the executions of one aggressive order) share one timestamp, as
-// a real matching engine reports them. The sequence is therefore monotone
-// non-decreasing for everything stamped by one Clock.
+// a real matching engine reports them. Within one session date the sequence is
+// therefore monotone non-decreasing for everything stamped by one Clock; at a
+// midnight rollover it restarts near zero, and the Clock reports the rollover
+// so the caller can put the new date on the wire first (see Stamp).
+//
+// The timestamp and the date of a message are derived from the same reading,
+// so a consumer that combines them gets back exactly the instant stamped.
 //
 // Clock is safe for concurrent use, but monotonicity on a *stream* also needs
 // the caller to deliver messages in stamping order (Manager holds one lock
 // across stamp and fan-out for exactly that reason).
 type Clock struct {
 	mu   sync.Mutex
+	day  string // session date of last, YYYY-MM-DD; "" before the first stamp
 	last int64
-	now  func() int64
+	now  func() time.Time
 }
 
-// dayRollback is how far the wall clock must fall behind the last stamp before
-// the Clock treats it as a new trading day (the midnight wrap of
-// NanosFromMidnight) rather than as clock jitter to be absorbed.
-const dayRollback = 12 * 3600 * int64(1e9)
+// SessionZone names the zone the ITCH timestamp midnight counts from. It is
+// sent on the wire as the session-start message's "tz".
+const SessionZone = "UTC"
 
-// NewClock returns a Clock reading NanosFromMidnight.
-func NewClock() *Clock { return &Clock{now: NanosFromMidnight} }
+// sessionLoc is the location SessionZone names.
+var sessionLoc = time.UTC
 
-// newClockFrom returns a Clock reading now (tests).
-func newClockFrom(now func() int64) *Clock { return &Clock{now: now} }
+// NewClock returns a Clock reading the system time.
+func NewClock() *Clock { return &Clock{now: time.Now} }
 
-// Stamp sets Timestamp on every message in msgs, in order.
-func (c *Clock) Stamp(msgs []Message) {
+// NewClockAt returns a Clock reading now instead of the system time.
+func NewClockAt(now func() time.Time) *Clock { return &Clock{now: now} }
+
+// Rollover is a session-start message the Clock inserted because the session
+// date changed. It belongs on the stream immediately before Before, the index
+// of the first message of the new day in the slice passed to Stamp.
+type Rollover struct {
+	Before int
+	Msg    Message
+}
+
+// Stamp sets Timestamp on every message in msgs, in order, and Date on every
+// session-start message (IsSessionStart) among them.
+//
+// When the session date changes at a message that is not itself a session
+// start, Stamp returns a Rollover carrying a freshly stamped session-start
+// message for the new date; the caller must deliver it before msgs[Before].
+// The first stamp a Clock ever makes establishes its date and never reports a
+// rollover. msgs is stamped in place; the result is nil on every ordinary day.
+func (c *Clock) Stamp(msgs []Message) []Rollover {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	var rolls []Rollover
 	for i := range msgs {
 		if i > 0 && msgs[i].ExecGroup != 0 && msgs[i].ExecGroup == msgs[i-1].ExecGroup {
 			msgs[i].Timestamp = msgs[i-1].Timestamp
 			continue
 		}
-		c.last = c.next()
-		msgs[i].Timestamp = c.last
+		ts, rolled := c.next()
+		if rolled && !IsSessionStart(&msgs[i]) {
+			start := SessionStart()
+			start.Timestamp = ts
+			start.Date = c.day
+			rolls = append(rolls, Rollover{Before: i, Msg: start})
+			ts, _ = c.next() // the date goes first; the message follows it
+		}
+		msgs[i].Timestamp = ts
+		if IsSessionStart(&msgs[i]) {
+			msgs[i].Date = c.day
+		}
 	}
+	return rolls
 }
 
-func (c *Clock) next() int64 {
-	t := c.now()
-	if t > c.last {
-		return t
+// next reads the clock once and returns the timestamp for it, and whether the
+// session date moved forward. A reading on an earlier date than the session's
+// (the clock stepped back across midnight) is jitter: the session date stays
+// and the sequence advances by one, as it does for any backward step.
+func (c *Clock) next() (int64, bool) {
+	r := c.now().In(sessionLoc)
+	day := r.Format(time.DateOnly)
+	midnight := time.Date(r.Year(), r.Month(), r.Day(), 0, 0, 0, 0, sessionLoc)
+	t := r.Sub(midnight).Nanoseconds()
+
+	switch {
+	case c.day == "":
+		c.day, c.last = day, t
+		return t, false
+	case day > c.day: // YYYY-MM-DD orders lexically
+		c.day, c.last = day, t
+		return t, true
+	case day == c.day && t > c.last:
+		c.last = t
+		return t, false
+	default:
+		c.last++
+		return c.last, false
 	}
-	if c.last-t > dayRollback {
-		return t // new day: the midnight wrap restarts the sequence
-	}
-	return c.last + 1
 }

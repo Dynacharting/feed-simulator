@@ -18,9 +18,12 @@ type Manager struct {
 	bufferSize int
 
 	// seqMu serialises stamp → encode → enqueue across every producer (the
-	// symbol runners broadcast concurrently). Holding it across all three is
-	// what makes each client's stream carry non-decreasing timestamps: a
-	// batch stamped later can never be enqueued ahead of one stamped earlier.
+	// symbol runners broadcast concurrently), and orders every subscription
+	// change against them. Holding it across all three is what makes each
+	// client's stream carry non-decreasing timestamps within a session date —
+	// a batch stamped later can never be enqueued ahead of one stamped earlier
+	// — and what puts a client's session date on its stream before any
+	// message that counts from it.
 	seqMu sync.Mutex
 	clock *itch.Clock
 }
@@ -76,8 +79,32 @@ func (m *Manager) ResolveTickers(tickers []string) (locates []uint16, all bool) 
 	return locates, false
 }
 
+// encoded is one batch encoded lazily, once per wire format, and shared by
+// every client that receives it.
+type encoded struct {
+	msgs              []itch.Message
+	jsonOnce, binOnce sync.Once
+	jsonData, binData [][]byte
+}
+
+func (e *encoded) frames(f Format) [][]byte {
+	switch f {
+	case FormatJSON:
+		e.jsonOnce.Do(func() { e.jsonData = encodeAllJSON(e.msgs) })
+		return e.jsonData
+	case FormatBinary:
+		e.binOnce.Do(func() { e.binData = encodeAllBinary(e.msgs) })
+		return e.binData
+	}
+	return nil
+}
+
 // Broadcast sends a batch of ITCH messages to all subscribed clients.
 // Messages are encoded once per format and fanned out.
+//
+// If the session date rolls over inside the batch, the new date's
+// session-start message goes to every client with any subscription — not only
+// to this symbol's — immediately before the first message of the new day.
 func (m *Manager) Broadcast(locate uint16, stock string, msgs []itch.Message) {
 	if len(msgs) == 0 {
 		return
@@ -88,64 +115,111 @@ func (m *Manager) Broadcast(locate uint16, stock string, msgs []itch.Message) {
 
 	// Each message gets its own timestamp; the executions of one aggressive
 	// order share one (itch.Clock).
-	m.clock.Stamp(msgs)
+	rolls := m.clock.Stamp(msgs)
 	for i := range msgs {
 		if msgs[i].Stock == "" {
 			msgs[i].Stock = stock
 		}
 	}
 
-	// Pre-encode for each format (lazy, only if needed)
-	var jsonEncoded [][]byte
-	var binaryEncoded [][]byte
-	var jsonOnce, binaryOnce sync.Once
-
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 
+	// Split the batch at each rollover (almost always none): segment, date,
+	// segment, ...
+	start := 0
+	for _, r := range rolls {
+		m.fanOut(locate, &encoded{msgs: msgs[start:r.Before]})
+		m.sendDate(r.Msg, nil)
+		start = r.Before
+	}
+	m.fanOut(locate, &encoded{msgs: msgs[start:]})
+}
+
+// fanOut sends batch to every client subscribed to locate. Caller holds m.mu.
+func (m *Manager) fanOut(locate uint16, batch *encoded) {
+	if len(batch.msgs) == 0 {
+		return
+	}
 	for _, c := range m.clients {
-		if !c.IsSubscribed(locate) {
-			continue
-		}
-
-		switch c.Format() {
-		case FormatJSON:
-			jsonOnce.Do(func() {
-				jsonEncoded = encodeAllJSON(msgs)
-			})
-			for _, data := range jsonEncoded {
-				if !c.Send(data) {
-					// buffer full, message dropped
-				}
-			}
-
-		case FormatBinary:
-			binaryOnce.Do(func() {
-				binaryEncoded = encodeAllBinary(msgs)
-			})
-			for _, data := range binaryEncoded {
-				if !c.Send(data) {
-					// buffer full, message dropped
-				}
-			}
+		if c.IsSubscribed(locate) {
+			sendFrames(c, batch.frames(c.Format()))
 		}
 	}
 }
 
-// SendToClient sends messages directly to a specific client (e.g., stock directory on connect).
-func (m *Manager) SendToClient(c *Client, msgs []itch.Message) {
+// Subscribe adds locates (or every symbol, if all) to c's subscription and
+// sends c its session start — the current session date — followed by dir
+// (the stock directory for what it subscribed to).
+//
+// It runs under the same lock as Broadcast, and the subscription takes effect
+// only after the session start and directory are enqueued, so no order or
+// trade message can reach c ahead of the date it counts from.
+func (m *Manager) Subscribe(c *Client, locates []uint16, all bool, dir []itch.Message) {
 	m.seqMu.Lock()
 	defer m.seqMu.Unlock()
-	m.clock.Stamp(msgs)
 
-	switch c.Format() {
-	case FormatJSON:
-		for _, data := range encodeAllJSON(msgs) {
-			c.Send(data)
+	msgs := make([]itch.Message, 0, len(dir)+1)
+	msgs = append(msgs, itch.SessionStart())
+	msgs = append(msgs, dir...)
+	m.sendStamped(c, msgs)
+
+	if all {
+		c.SubscribeAll()
+	} else {
+		c.Subscribe(locates)
+	}
+}
+
+// SetFormat switches c's wire format. A binary session start carries no date,
+// so a subscribed client switching formats is sent a fresh session start in
+// its new format before anything else reaches it.
+func (m *Manager) SetFormat(c *Client, f Format) {
+	m.seqMu.Lock()
+	defer m.seqMu.Unlock()
+	c.SetFormat(f)
+	if c.HasSubscription() {
+		m.sendStamped(c, []itch.Message{itch.SessionStart()})
+	}
+}
+
+// sendStamped stamps msgs and sends them, with any rollover session start in
+// place, to c. The clock has rolled for everyone, so a rollover also goes to
+// every other subscribed client. Caller holds m.seqMu.
+func (m *Manager) sendStamped(c *Client, msgs []itch.Message) {
+	rolls := m.clock.Stamp(msgs)
+	out := msgs
+	if len(rolls) > 0 {
+		m.mu.RLock()
+		out = make([]itch.Message, 0, len(msgs)+len(rolls))
+		start := 0
+		for _, r := range rolls {
+			m.sendDate(r.Msg, c)
+			out = append(out, msgs[start:r.Before]...)
+			out = append(out, r.Msg)
+			start = r.Before
 		}
-	case FormatBinary:
-		for _, data := range encodeAllBinary(msgs) {
-			c.Send(data)
+		out = append(out, msgs[start:]...)
+		m.mu.RUnlock()
+	}
+	sendFrames(c, (&encoded{msgs: out}).frames(c.Format()))
+}
+
+// sendDate sends a session-start message to every client with any
+// subscription, except skip. Caller holds m.seqMu and m.mu.
+func (m *Manager) sendDate(start itch.Message, skip *Client) {
+	date := &encoded{msgs: []itch.Message{start}}
+	for _, c := range m.clients {
+		if c != skip && c.HasSubscription() {
+			sendFrames(c, date.frames(c.Format()))
+		}
+	}
+}
+
+func sendFrames(c *Client, frames [][]byte) {
+	for _, data := range frames {
+		if !c.Send(data) {
+			// buffer full, message dropped
 		}
 	}
 }

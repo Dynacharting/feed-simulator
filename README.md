@@ -114,10 +114,32 @@ allow-list, the `before` cursor, `fill=zero`, and the 1000-row clamp all apply a
 | `order_delete` | `orderRef` | Full order removal |
 | `order_replace` | `origOrderRef`, `orderRef`, `shares`, `price` | Price/size modification |
 | `trade` | `orderRef`, `side`, `shares`, `price`, `matchNumber` | Non-displayed execution (ITCH `P`). Defined in the protocol; the simulator holds only displayed orders, so it never emits one |
-| `system_event` | `eventCode` | Market lifecycle events |
+| `system_event` | `eventCode`; on a session start also `date`, `tz` | Market lifecycle events, and the session date (below) |
 | `stock_trading_action` | `stock`, `tradingState` | Halt/resume notifications |
 
-All messages include `timestamp` (nanoseconds since midnight UTC) and `stockLocate`. Each message carries its own timestamp, non-decreasing along a connection's stream; the executions of one aggressive order share one.
+All messages include `timestamp` (nanoseconds since midnight UTC) and `stockLocate`. Each message carries its own timestamp, non-decreasing along a connection's stream within one session date; the executions of one aggressive order share one.
+
+#### Session date (extension to ITCH JSON)
+
+A `timestamp` is a time of day; the **session start** message says which day. It is a market-wide
+`system_event` with `eventCode` `"O"` (Start of Messages) and `stockLocate` `0`, plus two fields
+standard ITCH does not have:
+
+```json
+{"type":"system_event","eventCode":"O","stockLocate":0,"timestamp":13287284657891,"date":"2026-12-02","tz":"UTC"}
+```
+
+- `date` is `YYYY-MM-DD`: the day whose midnight every following `timestamp` counts from, in zone `tz`
+  (always `UTC`). `date` + `timestamp` is the message's instant; the server derives both from one
+  clock reading.
+- **On subscribe** it is the first message, before the `stock_directory` burst and before any
+  market data for that subscription.
+- **At midnight** a new one is sent to every subscribed client, whatever its symbols, before its
+  first message of the new day. `timestamp` restarts near zero after it.
+- **On a format switch** by a subscribed client, a fresh one is sent in the new format.
+- Binary clients receive the same message as the plain 12-byte ITCH system event `O`, without the
+  date.
+- Like every frame, it is dropped if the client's send buffer is full.
 
 
 ### REST API Reference
