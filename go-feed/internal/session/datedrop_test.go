@@ -131,6 +131,55 @@ func TestFullBufferAtRolloverDisconnects(t *testing.T) {
 	}
 }
 
+// The usual reason a buffer is full is a write pump stuck on a slow peer. Then
+// disconnecting it must not hold the manager's locks while the close frame
+// waits for the stuck pump: the rollover returns promptly for everyone.
+func TestDateDropWithStalledWritePumpDoesNotBlock(t *testing.T) {
+	m := newTestManager()
+	now := time.Date(2026, 12, 1, 23, 59, 59, 900_000_000, time.UTC)
+	m.clock = itch.NewClockAt(func() time.Time { return now })
+
+	registered := make(chan *Client, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			t.Errorf("upgrade: %v", err)
+			return
+		}
+		c := addClientBuf(m, 2)
+		c.Conn = conn
+		go writePump(c)
+		registered <- c
+	}))
+	defer srv.Close()
+	ws, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(srv.URL, "http"), nil)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer ws.Close() // the peer never reads
+	slow := <-registered
+
+	// Stall the pump in WriteMessage on a frame far larger than the socket
+	// buffers, then fill the queue behind it.
+	slow.Send(make([]byte, 64<<20))
+	for deadline := time.Now().Add(5 * time.Second); len(slow.sendCh) != 0; {
+		if time.Now().After(deadline) {
+			t.Fatal("write pump never picked up the large frame")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	time.Sleep(50 * time.Millisecond) // let it block in the write
+	subscribe(m, slow, "NEXO")        // date + 1 directory: queue full
+
+	now = time.Date(2026, 12, 2, 0, 0, 0, 5_000, time.UTC)
+	start := time.Now()
+	m.Broadcast(1, "NEXO", []itch.Message{{Type: itch.MsgOrderDelete, StockLocate: 1}})
+	if d := time.Since(start); d > closeWait/4 {
+		t.Fatalf("rollover took %v with a stalled client; it must not wait on that client's socket", d)
+	}
+	assertDisconnectedForDate(t, slow)
+}
+
 // Midnight inside another client's subscribe burst: an existing client with a
 // full buffer is disconnected the same way.
 func TestFullBufferAtRolloverDuringAnotherSubscribe(t *testing.T) {
