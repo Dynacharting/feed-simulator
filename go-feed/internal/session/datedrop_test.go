@@ -1,11 +1,51 @@
 package session
 
 import (
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/gorilla/websocket"
 	"github.com/ndrandal/feed-simulator/go-feed/internal/itch"
 )
+
+// Over a real WebSocket, a client disconnected for a dropped date receives a
+// close frame naming why (1013 "try again later" plus dateDropReason).
+func TestDateDropCloseFrameOnTheWire(t *testing.T) {
+	m := newTestManager()
+	registered := make(chan *Client, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			t.Errorf("upgrade: %v", err)
+			return
+		}
+		// A zero-slot buffer and no write pump: the session start cannot be queued.
+		c := addClientBuf(m, 0)
+		c.Conn = conn
+		registered <- c
+	}))
+	defer srv.Close()
+
+	ws, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(srv.URL, "http"), nil)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer ws.Close()
+	c := <-registered
+	m.Subscribe(c, nil, true, nil)
+	assertDisconnectedForDate(t, c)
+
+	ws.SetReadDeadline(time.Now().Add(5 * time.Second))
+	_, _, err = ws.ReadMessage()
+	var ce *websocket.CloseError
+	if !errors.As(err, &ce) || ce.Code != websocket.CloseTryAgainLater || ce.Text != dateDropReason {
+		t.Fatalf("read err = %v, want close 1013 %q", err, dateDropReason)
+	}
+}
 
 // addClientBuf registers a client whose send buffer holds n frames.
 func addClientBuf(m *Manager, n int) *Client {
