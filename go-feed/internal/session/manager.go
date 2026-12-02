@@ -3,6 +3,7 @@ package session
 import (
 	"log"
 	"sync"
+	"sync/atomic"
 
 	"github.com/gorilla/websocket"
 	"github.com/ndrandal/feed-simulator/go-feed/internal/itch"
@@ -202,7 +203,21 @@ func (m *Manager) sendStamped(c *Client, msgs []itch.Message) {
 		out = append(out, msgs[start:]...)
 		m.mu.RUnlock()
 	}
-	sendFrames(c, (&encoded{msgs: out}).frames(c.Format()))
+	// Each session start is sent on its own so a failure to enqueue one can be
+	// told apart from a dropped directory entry.
+	f := c.Format()
+	start := 0
+	for i := range out {
+		if !itch.IsSessionStart(&out[i]) {
+			continue
+		}
+		sendFrames(c, (&encoded{msgs: out[start:i]}).frames(f))
+		if !sendDateFrames(c, (&encoded{msgs: out[i : i+1]}).frames(f)) {
+			return
+		}
+		start = i + 1
+	}
+	sendFrames(c, (&encoded{msgs: out[start:]}).frames(f))
 }
 
 // sendDate sends a session-start message to every client with any
@@ -211,17 +226,38 @@ func (m *Manager) sendDate(start itch.Message, skip *Client) {
 	date := &encoded{msgs: []itch.Message{start}}
 	for _, c := range m.clients {
 		if c != skip && c.HasSubscription() {
-			sendFrames(c, date.frames(c.Format()))
+			sendDateFrames(c, date.frames(c.Format()))
 		}
 	}
 }
 
+// sendFrames enqueues frames for c. A frame that does not fit in c's send
+// buffer is dropped and counted (Client.Dropped).
 func sendFrames(c *Client, frames [][]byte) {
 	for _, data := range frames {
+		c.Send(data)
+	}
+}
+
+// dateDropReason is the close reason a client is given when its session date
+// could not be queued. It fits a WebSocket close frame (≤123 bytes).
+const dateDropReason = "session date not delivered: send buffer full; reconnect and resubscribe"
+
+// sendDateFrames enqueues a session start for c. The session date travels on
+// this message alone, so it is never dropped: if it cannot be queued, c is
+// disconnected with a close reason rather than left reading new-day timestamps
+// against the old date. On resubscribe it gets the date first (Subscribe).
+// Reports whether the date was queued. Caller holds m.seqMu, so nothing is
+// enqueued for c after a failed date — Send refuses once c is closed.
+func sendDateFrames(c *Client, frames [][]byte) bool {
+	for _, data := range frames {
 		if !c.Send(data) {
-			// buffer full, message dropped
+			log.Printf("client %d disconnected: %s (dropped %d)", c.ID, dateDropReason, atomic.LoadUint64(&c.Dropped))
+			c.CloseWithReason(websocket.CloseTryAgainLater, dateDropReason)
+			return false
 		}
 	}
+	return true
 }
 
 // ClientCount returns the number of connected clients.

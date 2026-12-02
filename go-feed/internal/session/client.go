@@ -3,9 +3,13 @@ package session
 import (
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/gorilla/websocket"
 )
+
+// closeWait bounds how long a close frame may take to write.
+const closeWait = time.Second
 
 // Format represents the client's preferred encoding format.
 type Format int
@@ -28,6 +32,7 @@ type Client struct {
 	sendCh      chan []byte
 	done        chan struct{}
 	closeOnce   sync.Once
+	closeReason string // set once, before done is closed
 	bufferSize  int
 
 	// stats
@@ -128,8 +133,14 @@ func (c *Client) IsAllSubscribed() bool {
 }
 
 // Send enqueues data to be sent to the client.
-// Returns false if the buffer is full (message dropped).
+// Returns false if the buffer is full (message dropped) or the client is
+// already closed (nothing is enqueued after Close).
 func (c *Client) Send(data []byte) bool {
+	select {
+	case <-c.done:
+		return false
+	default:
+	}
 	select {
 	case c.sendCh <- data:
 		return true
@@ -153,6 +164,36 @@ func (c *Client) Done() <-chan struct{} {
 func (c *Client) Close() {
 	c.closeOnce.Do(func() {
 		close(c.done)
-		c.Conn.Close()
+		if c.Conn != nil {
+			c.Conn.Close()
+		}
 	})
+}
+
+// CloseWithReason terminates the client connection, first sending a WebSocket
+// close frame carrying code and reason so the client can tell why. It has no
+// effect if the client is already closed.
+func (c *Client) CloseWithReason(code int, reason string) {
+	c.closeOnce.Do(func() {
+		c.closeReason = reason
+		close(c.done)
+		if c.Conn != nil {
+			// WriteControl is safe to call concurrently with the write pump.
+			_ = c.Conn.WriteControl(websocket.CloseMessage,
+				websocket.FormatCloseMessage(code, reason),
+				time.Now().Add(closeWait))
+			c.Conn.Close()
+		}
+	})
+}
+
+// CloseReason returns the reason given to CloseWithReason, or "" if the
+// client was not closed that way.
+func (c *Client) CloseReason() string {
+	select {
+	case <-c.done:
+		return c.closeReason
+	default:
+		return ""
+	}
 }
