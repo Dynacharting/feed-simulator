@@ -128,11 +128,16 @@ func (m *Manager) Broadcast(locate uint16, stock string, msgs []itch.Message) {
 
 	// Split the batch at each rollover (almost always none): segment, date,
 	// segment, ...
+	// A session start in the batch that is itself the rollover goes out as the
+	// date to every subscribed client, in place of its fan-out.
 	start := 0
 	for _, r := range rolls {
 		m.fanOut(locate, &encoded{msgs: msgs[start:r.Before]})
 		m.sendDate(r.Msg, nil)
 		start = r.Before
+		if r.InPlace {
+			start++
+		}
 	}
 	m.fanOut(locate, &encoded{msgs: msgs[start:]})
 }
@@ -186,7 +191,9 @@ func (m *Manager) SetFormat(c *Client, f Format) {
 
 // sendStamped stamps msgs and sends them, with any rollover session start in
 // place, to c. The clock has rolled for everyone, so a rollover also goes to
-// every other subscribed client. Caller holds m.seqMu.
+// every other subscribed client — including one that landed on a session start
+// in msgs (Subscribe, SetFormat), which c gets once, as msgs carries it.
+// Caller holds m.seqMu.
 func (m *Manager) sendStamped(c *Client, msgs []itch.Message) {
 	rolls := m.clock.Stamp(msgs)
 	out := msgs
@@ -196,6 +203,9 @@ func (m *Manager) sendStamped(c *Client, msgs []itch.Message) {
 		start := 0
 		for _, r := range rolls {
 			m.sendDate(r.Msg, c)
+			if r.InPlace {
+				continue // msgs[r.Before] is already c's dated session start
+			}
 			out = append(out, msgs[start:r.Before]...)
 			out = append(out, r.Msg)
 			start = r.Before

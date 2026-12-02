@@ -42,12 +42,19 @@ func NewClock() *Clock { return &Clock{now: time.Now} }
 // NewClockAt returns a Clock reading now instead of the system time.
 func NewClockAt(now func() time.Time) *Clock { return &Clock{now: now} }
 
-// Rollover is a session-start message the Clock inserted because the session
-// date changed. It belongs on the stream immediately before Before, the index
-// of the first message of the new day in the slice passed to Stamp.
+// Rollover reports that the session date changed at msgs[Before], the first
+// message of the new day in the slice passed to Stamp.
+//
+// Normally Msg is a session-start message the Clock inserted for the new date;
+// it belongs on the stream immediately before msgs[Before]. When msgs[Before]
+// is itself a session start, nothing is inserted: InPlace is set, msgs[Before]
+// already carries the new date, and Msg is a copy of it. The day has changed
+// for every stream the Clock stamps, so the caller still owes the new date to
+// every stream other than the one msgs is bound for.
 type Rollover struct {
-	Before int
-	Msg    Message
+	Before  int
+	Msg     Message
+	InPlace bool
 }
 
 // Stamp sets Timestamp on every message in msgs, in order, and Date on every
@@ -56,7 +63,8 @@ type Rollover struct {
 // When the session date changes at a message that is not itself a session
 // start, Stamp returns a Rollover carrying a freshly stamped session-start
 // message for the new date; the caller must deliver it before msgs[Before].
-// The first stamp a Clock ever makes establishes its date and never reports a
+// When it changes at a session start, Stamp returns an InPlace Rollover (see
+// Rollover). The first stamp a Clock ever makes establishes its date and never reports a
 // rollover. msgs is stamped in place; the result is nil on every ordinary day.
 func (c *Clock) Stamp(msgs []Message) []Rollover {
 	c.mu.Lock()
@@ -78,6 +86,9 @@ func (c *Clock) Stamp(msgs []Message) []Rollover {
 		msgs[i].Timestamp = ts
 		if IsSessionStart(&msgs[i]) {
 			msgs[i].Date = c.day
+			if rolled {
+				rolls = append(rolls, Rollover{Before: i, Msg: msgs[i], InPlace: true})
+			}
 		}
 	}
 	return rolls
