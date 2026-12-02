@@ -21,12 +21,19 @@ func EncodeJSON(m *Message) ([]byte, error) {
 func msgToMap(m *Message) map[string]any {
 	switch m.Type {
 	case MsgSystemEvent:
-		return map[string]any{
+		obj := map[string]any{
 			"type":        "system_event",
 			"timestamp":   m.Timestamp,
 			"stockLocate": m.StockLocate,
 			"eventCode":   string([]byte{m.EventCode}),
 		}
+		// Extension to ITCH: the session date the timestamp midnight counts
+		// from, on session-start messages (see SessionStart).
+		if m.Date != "" {
+			obj["date"] = m.Date
+			obj["tz"] = SessionZone
+		}
+		return obj
 
 	case MsgStockDirectory:
 		return map[string]any{
