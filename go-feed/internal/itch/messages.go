@@ -51,7 +51,11 @@ type Message struct {
 	MatchNumber  uint64
 	MPID         string // 4-char market participant
 	EventCode    byte   // for system events
-	TradingState byte   // for trading action
+	// Date is the session date (YYYY-MM-DD, in SessionZone) that Timestamp's
+	// midnight counts from. Set by Clock.Stamp on session-start messages only,
+	// and sent only in JSON — an extension to ITCH (see SessionStart).
+	Date         string
+	TradingState byte // for trading action
 	Reserved     byte
 
 	// Stock Directory fields
@@ -80,6 +84,20 @@ type Message struct {
 	// belongs to. Adjacent messages with the same non-zero ExecGroup are one
 	// matching event and share one timestamp (see Clock.Stamp).
 	ExecGroup uint64
+}
+
+// SessionStart returns an unstamped session-start message: a market-wide
+// (stockLocate 0) system event 'O', Start of Messages. Clock.Stamp fills its
+// Timestamp and its Date. In JSON it carries "date" and "tz", which tell a
+// consumer which day the ITCH nanoseconds-since-midnight count from; in binary
+// it is the plain 12-byte ITCH system event.
+func SessionStart() Message {
+	return Message{Type: MsgSystemEvent, EventCode: EventStartOfMessages}
+}
+
+// IsSessionStart reports whether m is a session-start message.
+func IsSessionStart(m *Message) bool {
+	return m.Type == MsgSystemEvent && m.EventCode == EventStartOfMessages
 }
 
 // NanosFromMidnight returns the current nanoseconds since midnight UTC.
