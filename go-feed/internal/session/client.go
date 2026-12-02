@@ -99,6 +99,13 @@ func (c *Client) IsSubscribed(locate uint16) bool {
 	return c.symbols[locate]
 }
 
+// HasSubscription reports whether the client is subscribed to anything.
+func (c *Client) HasSubscription() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.allSymbols || len(c.symbols) > 0
+}
+
 // SubscribedLocates returns the set of subscribed locate codes.
 func (c *Client) SubscribedLocates() []uint16 {
 	c.mu.RLock()
