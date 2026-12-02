@@ -130,12 +130,7 @@ func (m *Manager) Broadcast(locate uint16, stock string, msgs []itch.Message) {
 	start := 0
 	for _, r := range rolls {
 		m.fanOut(locate, &encoded{msgs: msgs[start:r.Before]})
-		date := &encoded{msgs: []itch.Message{r.Msg}}
-		for _, c := range m.clients {
-			if c.HasSubscription() {
-				sendFrames(c, date.frames(c.Format()))
-			}
-		}
+		m.sendDate(r.Msg, nil)
 		start = r.Before
 	}
 	m.fanOut(locate, &encoded{msgs: msgs[start:]})
@@ -176,22 +171,49 @@ func (m *Manager) Subscribe(c *Client, locates []uint16, all bool, dir []itch.Me
 	}
 }
 
+// SetFormat switches c's wire format. A binary session start carries no date,
+// so a subscribed client switching formats is sent a fresh session start in
+// its new format before anything else reaches it.
+func (m *Manager) SetFormat(c *Client, f Format) {
+	m.seqMu.Lock()
+	defer m.seqMu.Unlock()
+	c.SetFormat(f)
+	if c.HasSubscription() {
+		m.sendStamped(c, []itch.Message{itch.SessionStart()})
+	}
+}
+
 // sendStamped stamps msgs and sends them, with any rollover session start in
-// place, to c alone. Caller holds m.seqMu.
+// place, to c. The clock has rolled for everyone, so a rollover also goes to
+// every other subscribed client. Caller holds m.seqMu.
 func (m *Manager) sendStamped(c *Client, msgs []itch.Message) {
 	rolls := m.clock.Stamp(msgs)
 	out := msgs
 	if len(rolls) > 0 {
+		m.mu.RLock()
 		out = make([]itch.Message, 0, len(msgs)+len(rolls))
 		start := 0
 		for _, r := range rolls {
+			m.sendDate(r.Msg, c)
 			out = append(out, msgs[start:r.Before]...)
 			out = append(out, r.Msg)
 			start = r.Before
 		}
 		out = append(out, msgs[start:]...)
+		m.mu.RUnlock()
 	}
 	sendFrames(c, (&encoded{msgs: out}).frames(c.Format()))
+}
+
+// sendDate sends a session-start message to every client with any
+// subscription, except skip. Caller holds m.seqMu and m.mu.
+func (m *Manager) sendDate(start itch.Message, skip *Client) {
+	date := &encoded{msgs: []itch.Message{start}}
+	for _, c := range m.clients {
+		if c != skip && c.HasSubscription() {
+			sendFrames(c, date.frames(c.Format()))
+		}
+	}
 }
 
 func sendFrames(c *Client, frames [][]byte) {

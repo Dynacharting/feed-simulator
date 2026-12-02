@@ -102,10 +102,10 @@ func handleControl(c *Client, mgr *Manager, ctrl *controlMessage) {
 	case "format":
 		switch ctrl.Format {
 		case "binary":
-			c.SetFormat(FormatBinary)
+			mgr.SetFormat(c, FormatBinary)
 			log.Printf("client %d switched to binary format", c.ID)
 		case "json":
-			c.SetFormat(FormatJSON)
+			mgr.SetFormat(c, FormatJSON)
 			log.Printf("client %d switched to json format", c.ID)
 		default:
 			log.Printf("client %d unknown format: %s", c.ID, ctrl.Format)
