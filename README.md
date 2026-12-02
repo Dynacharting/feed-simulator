@@ -136,8 +136,10 @@ standard ITCH does not have:
   market data for that subscription.
 - **At midnight** a new one is sent to every subscribed client, whatever its symbols, before its
   first message of the new day. `timestamp` restarts near zero after it.
+- **On a format switch** by a subscribed client, a fresh one is sent in the new format.
 - Binary clients receive the same message as the plain 12-byte ITCH system event `O`, without the
   date.
+- Like every frame, it is dropped if the client's send buffer is full.
 
 
 ### REST API Reference

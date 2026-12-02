@@ -150,8 +150,9 @@ is dead unless you opt in. It is set only in `docker-compose.yml:29`.
   `timestamp` is nanoseconds since midnight UTC; the day comes from the **session start**, a
   `system_event` `eventCode:"O"`, `stockLocate:0`, with two ITCH-JSON extension fields
   `date` (`YYYY-MM-DD`) and `tz` (`"UTC"`). It is sent first on every subscribe (before the
-  stock directory) and to every subscribed client at each midnight rollover, before its first
-  new-day message. `itch.Clock` derives the timestamp and the date from one reading and reports
+  stock directory), on a subscribed client's format switch, and to every subscribed client at each
+  midnight rollover — including one that lands inside another client's subscribe burst — before its
+  first new-day message. `itch.Clock` derives the timestamp and the date from one reading and reports
   the rollover; `session.Manager` holds `seqMu` across stamp, fan-out **and subscribe**, which is
   what guarantees the ordering. Binary carries the plain 12-byte `O` with no date. Consumers
   (krn-common's ITCH adapter, ENC-1827) must take the date from this message, never from their own
