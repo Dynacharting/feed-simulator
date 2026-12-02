@@ -249,15 +249,33 @@ const dateDropReason = "session date not delivered: send buffer full; reconnect 
 // against the old date. On resubscribe it gets the date first (Subscribe).
 // Reports whether the date was queued. Caller holds m.seqMu, so nothing is
 // enqueued for c after a failed date — Send refuses once c is closed.
+//
+// A date that encoded to no frame at all is treated as not delivered too.
 func sendDateFrames(c *Client, frames [][]byte) bool {
+	if len(frames) == 0 {
+		dateNotDelivered(c, "session date could not be encoded")
+		return false
+	}
 	for _, data := range frames {
 		if !c.Send(data) {
-			log.Printf("client %d disconnected: %s (dropped %d)", c.ID, dateDropReason, atomic.LoadUint64(&c.Dropped))
-			c.CloseWithReason(websocket.CloseTryAgainLater, dateDropReason)
+			dateNotDelivered(c, dateDropReason)
 			return false
 		}
 	}
 	return true
+}
+
+// dateNotDelivered disconnects c, which is missing its session date. A client
+// that is already closed (its write pump failed and it awaits Unregister) is
+// left alone: its buffer was not the problem and it receives nothing anyway.
+func dateNotDelivered(c *Client, reason string) {
+	select {
+	case <-c.Done():
+		return
+	default:
+	}
+	log.Printf("client %d disconnected: %s (dropped %d)", c.ID, reason, atomic.LoadUint64(&c.Dropped))
+	c.CloseWithReason(websocket.CloseTryAgainLater, reason)
 }
 
 // ClientCount returns the number of connected clients.

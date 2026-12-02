@@ -170,19 +170,25 @@ func (c *Client) Close() {
 	})
 }
 
-// CloseWithReason terminates the client connection, first sending a WebSocket
-// close frame carrying code and reason so the client can tell why. It has no
-// effect if the client is already closed.
+// CloseWithReason terminates the client: Send refuses from the moment it
+// returns. A WebSocket close frame carrying code and reason is then written,
+// and the connection closed, in the background — it never blocks the caller,
+// who may hold the manager's locks. The close frame is best-effort: if the
+// write pump is stalled on a slow peer it waits up to closeWait for the write
+// lock, then the connection is closed without it. It has no effect if the
+// client is already closed.
 func (c *Client) CloseWithReason(code int, reason string) {
 	c.closeOnce.Do(func() {
 		c.closeReason = reason
 		close(c.done)
 		if c.Conn != nil {
-			// WriteControl is safe to call concurrently with the write pump.
-			_ = c.Conn.WriteControl(websocket.CloseMessage,
-				websocket.FormatCloseMessage(code, reason),
-				time.Now().Add(closeWait))
-			c.Conn.Close()
+			go func(conn *websocket.Conn) {
+				// WriteControl is safe to call concurrently with the write pump.
+				_ = conn.WriteControl(websocket.CloseMessage,
+					websocket.FormatCloseMessage(code, reason),
+					time.Now().Add(closeWait))
+				conn.Close()
+			}(c.Conn)
 		}
 	})
 }
