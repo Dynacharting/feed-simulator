@@ -167,18 +167,51 @@ func TestClockRolloverMidBatch(t *testing.T) {
 }
 
 // A session start that is itself the first new-day message takes the new date
-// and needs no inserted copy.
+// and needs no inserted copy — but the day still changed for every other
+// stream, so Stamp reports it as an InPlace rollover (ENC-1868).
 func TestClockRolloverAtSessionStart(t *testing.T) {
 	now := at(daySpan - 1)
 	c := NewClockAt(func() time.Time { return now })
 	c.Stamp(make([]Message, 1))
 	now = at(daySpan + 10)
 	msgs := []Message{SessionStart(), {Type: MsgStockDirectory}}
-	if rolls := c.Stamp(msgs); rolls != nil {
-		t.Fatalf("got inserted rollover %+v; the session start already carries the date", rolls)
-	}
+	rolls := c.Stamp(msgs)
 	if msgs[0].Date != "2026-12-02" {
 		t.Fatalf("date = %q, want 2026-12-02", msgs[0].Date)
+	}
+	if len(rolls) != 1 || !rolls[0].InPlace || rolls[0].Before != 0 {
+		t.Fatalf("rollovers = %+v, want one InPlace at index 0", rolls)
+	}
+	if rolls[0].Msg != msgs[0] {
+		t.Fatalf("rollover msg %+v is not the in-place session start %+v", rolls[0].Msg, msgs[0])
+	}
+
+	// A session start later on the same new day reports nothing.
+	now = at(daySpan + 20)
+	if rolls := c.Stamp([]Message{SessionStart()}); rolls != nil {
+		t.Fatalf("same-day session start reported %+v", rolls)
+	}
+}
+
+// A session start mid-batch that lands on the rollover is reported in place at
+// its own index, and the inserted kind is never reported for it.
+func TestClockRolloverAtSessionStartMidBatch(t *testing.T) {
+	readings := []time.Time{
+		at(daySpan - 2000), // establishes 2026-12-01
+		at(daySpan - 1000), // msg 0, old day
+		at(daySpan + 500),  // msg 1 (session start): new day
+		at(daySpan + 600),  // msg 2
+	}
+	i := 0
+	c := NewClockAt(func() time.Time { r := readings[i]; i++; return r })
+	c.Stamp(make([]Message, 1))
+	msgs := []Message{{Type: MsgOrderDelete}, SessionStart(), {Type: MsgOrderDelete}}
+	rolls := c.Stamp(msgs)
+	if len(rolls) != 1 || !rolls[0].InPlace || rolls[0].Before != 1 || rolls[0].Msg.Date != "2026-12-02" {
+		t.Fatalf("rollovers = %+v, want one InPlace at index 1 dated 2026-12-02", rolls)
+	}
+	if msgs[1].Timestamp != 500 || msgs[2].Timestamp != 600 {
+		t.Fatalf("timestamps %d %d", msgs[1].Timestamp, msgs[2].Timestamp)
 	}
 }
 
