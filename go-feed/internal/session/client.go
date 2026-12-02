@@ -128,8 +128,14 @@ func (c *Client) IsAllSubscribed() bool {
 }
 
 // Send enqueues data to be sent to the client.
-// Returns false if the buffer is full (message dropped).
+// Returns false if the buffer is full (message dropped) or the client is
+// already closed (nothing is enqueued after Close).
 func (c *Client) Send(data []byte) bool {
+	select {
+	case <-c.done:
+		return false
+	default:
+	}
 	select {
 	case c.sendCh <- data:
 		return true
