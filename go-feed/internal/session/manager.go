@@ -82,9 +82,9 @@ func (m *Manager) ResolveTickers(tickers []string) (locates []uint16, all bool) 
 // encoded is one batch encoded lazily, once per wire format, and shared by
 // every client that receives it.
 type encoded struct {
-	msgs               []itch.Message
-	jsonOnce, binOnce  sync.Once
-	jsonData, binData  [][]byte
+	msgs              []itch.Message
+	jsonOnce, binOnce sync.Once
+	jsonData, binData [][]byte
 }
 
 func (e *encoded) frames(f Format) [][]byte {
@@ -174,13 +174,6 @@ func (m *Manager) Subscribe(c *Client, locates []uint16, all bool, dir []itch.Me
 	} else {
 		c.Subscribe(locates)
 	}
-}
-
-// SendToClient sends messages directly to a specific client.
-func (m *Manager) SendToClient(c *Client, msgs []itch.Message) {
-	m.seqMu.Lock()
-	defer m.seqMu.Unlock()
-	m.sendStamped(c, msgs)
 }
 
 // sendStamped stamps msgs and sends them, with any rollover session start in

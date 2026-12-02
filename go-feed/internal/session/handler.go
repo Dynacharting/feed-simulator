@@ -82,15 +82,14 @@ func handleControl(c *Client, mgr *Manager, ctrl *controlMessage) {
 	switch ctrl.Action {
 	case "subscribe":
 		locates, all := mgr.ResolveTickers(ctrl.Symbols)
+		// The session date goes first, then the stock directory, and only
+		// then does the subscription start delivering market data.
 		if all {
-			c.SubscribeAll()
+			mgr.Subscribe(c, nil, true, stockDirectory(mgr, nil, true))
 			log.Printf("client %d subscribed to all symbols", c.ID)
-			// Send stock directory for all symbols
-			sendStockDirectory(c, mgr, nil, true)
 		} else if len(locates) > 0 {
-			c.Subscribe(locates)
+			mgr.Subscribe(c, locates, false, stockDirectory(mgr, locates, false))
 			log.Printf("client %d subscribed to %v", c.ID, ctrl.Symbols)
-			sendStockDirectory(c, mgr, locates, false)
 		}
 
 	case "unsubscribe":
@@ -117,8 +116,8 @@ func handleControl(c *Client, mgr *Manager, ctrl *controlMessage) {
 	}
 }
 
-// sendStockDirectory sends stock directory messages for subscribed symbols.
-func sendStockDirectory(c *Client, mgr *Manager, locates []uint16, all bool) {
+// stockDirectory builds the stock directory messages for subscribed symbols.
+func stockDirectory(mgr *Manager, locates []uint16, all bool) []itch.Message {
 	syms := mgr.Symbols()
 	var msgs []itch.Message
 
@@ -156,7 +155,7 @@ func sendStockDirectory(c *Client, mgr *Manager, locates []uint16, all bool) {
 		})
 	}
 
-	mgr.SendToClient(c, msgs)
+	return msgs
 }
 
 // writePump sends messages from the send channel to the WebSocket.
