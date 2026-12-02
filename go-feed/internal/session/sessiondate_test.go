@@ -173,3 +173,105 @@ func TestBroadcastMidnightRollover(t *testing.T) {
 		t.Fatalf("unsubscribed client got %+v", fi)
 	}
 }
+
+// steppingClock reads 23:59:59.999999 for the first n readings and
+// 00:00:00.000001 + i ns on the next day after that.
+func steppingClock(n int) func() time.Time {
+	i := 0
+	return func() time.Time {
+		i++
+		if i <= n {
+			return time.Date(2026, 12, 1, 23, 59, 59, 999_999_000+i, time.UTC)
+		}
+		return time.Date(2026, 12, 2, 0, 0, 0, 1_000+i, time.UTC)
+	}
+}
+
+// Midnight inside a batch: old-day messages stay before the new date, new-day
+// messages follow it.
+func TestBroadcastRolloverMidBatch(t *testing.T) {
+	m := newTestManager()
+	m.clock = itch.NewClockAt(steppingClock(1 + 30 + 2)) // a's subscribe (date + 30 dir), then 2 old-day msgs
+	a := addClient(m)
+	subscribe(m, a, "*")
+	drain(t, a)
+
+	m.Broadcast(1, "NEXO", []itch.Message{
+		{Type: itch.MsgAddOrder, StockLocate: 1},
+		{Type: itch.MsgOrderDelete, StockLocate: 1},
+		{Type: itch.MsgOrderCancel, StockLocate: 1},
+		{Type: itch.MsgOrderDelete, StockLocate: 1},
+	})
+	fs := drain(t, a)
+	got := make([]string, len(fs))
+	for i, f := range fs {
+		got[i] = f.Type
+		if f.isDate() {
+			got[i] = "date:" + f.Date
+		}
+	}
+	want := []string{"add_order", "order_delete", "date:2026-12-02", "order_cancel", "order_delete"}
+	if len(got) != len(want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("got %v, want %v", got, want)
+		}
+	}
+}
+
+// Midnight inside one client's subscribe burst must still reach every other
+// subscribed client: the clock rolls for everyone.
+func TestRolloverDuringAnotherSubscribe(t *testing.T) {
+	m := newTestManager()
+	// a's subscribe: date + 1 directory = 2 readings; then b's subscribe rolls
+	// after its date + 4 directory entries.
+	m.clock = itch.NewClockAt(steppingClock(2 + 5))
+	a, b := addClient(m), addClient(m)
+	subscribe(m, a, "NEXO")
+	drain(t, a)
+
+	subscribe(m, b, "*")
+	fb := drain(t, b)
+	dates := 0
+	for _, f := range fb {
+		if f.isDate() {
+			dates++
+		}
+	}
+	if dates != 2 || fb[len(fb)-1].Type != "stock_directory" {
+		t.Fatalf("subscriber got %d dates (want old + new) in %d frames", dates, len(fb))
+	}
+
+	fa := drain(t, a)
+	if len(fa) != 1 || !fa[0].isDate() || fa[0].Date != "2026-12-02" {
+		t.Fatalf("existing client got %+v, want the new date", fa)
+	}
+}
+
+// A binary session start carries no date, so switching a subscribed client to
+// JSON sends it a dated one before any JSON market data.
+func TestFormatSwitchToJSONResendsDate(t *testing.T) {
+	m := newTestManager()
+	c := addClient(m)
+	handleControl(c, m, &controlMessage{Action: "format", Format: "binary"})
+	subscribe(m, c, "NEXO")
+	for len(c.sendCh) > 0 {
+		<-c.sendCh // binary frames
+	}
+	handleControl(c, m, &controlMessage{Action: "format", Format: "json"})
+	m.Broadcast(1, "NEXO", []itch.Message{{Type: itch.MsgOrderDelete, StockLocate: 1}})
+
+	fs := drain(t, c)
+	if len(fs) != 2 || !fs[0].isDate() || fs[1].Type != "order_delete" {
+		t.Fatalf("after switch to json got %+v, want date then order_delete", fs)
+	}
+
+	// Switching format before subscribing sends nothing.
+	d := addClient(m)
+	handleControl(d, m, &controlMessage{Action: "format", Format: "json"})
+	if n := len(d.sendCh); n != 0 {
+		t.Fatalf("unsubscribed client got %d frames on format switch", n)
+	}
+}
