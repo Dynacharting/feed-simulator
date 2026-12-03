@@ -70,15 +70,14 @@ func (h *History) QueryCandles(ctx context.Context, f persist.CandleFilter) ([]p
 	}
 	limit := persist.ClampLimit(f.Limit)
 
-	_, archiveMax, hasArchive, err := h.archive.Bounds()
+	// Start of the day after the newest archived day: live owns bars at/after it.
+	split, hasArchive, err := h.split()
 	if err != nil {
 		return nil, err
 	}
 	if !hasArchive {
 		return h.TradeReader.QueryCandles(ctx, f) // archiving enabled but nothing archived yet
 	}
-	// Start of the day after the newest archived day: live owns bars at/after it.
-	split := archiveMax.AddDate(0, 0, 1)
 
 	var merged []persist.Candle
 
@@ -175,14 +174,22 @@ func (h *History) QueryTrades(ctx context.Context, f persist.TradeFilter) ([]per
 		need = persist.MaxLimit
 	}
 
-	cutoff := h.now().AddDate(0, 0, -h.retentionDays)
+	// Same split as QueryCandles: live owns trades at/after the start of the day
+	// after the newest archived day, the archive owns everything before it.
+	splitAt, hasArchive, err := h.split()
+	if err != nil {
+		return nil, err
+	}
+	if !hasArchive {
+		return h.TradeReader.QueryTrades(ctx, f) // archiving enabled but nothing archived yet
+	}
 
 	var combined []persist.Trade
 
-	// Live portion: range reaches live when To is unbounded or at/after cutoff.
-	if f.To == nil || !f.To.Before(cutoff) {
-		liveFrom := cutoff
-		if f.From != nil && f.From.After(cutoff) {
+	// Live portion: range reaches live when To is unbounded or at/after the split.
+	if f.To == nil || !f.To.Before(splitAt) {
+		liveFrom := splitAt
+		if f.From != nil && f.From.After(splitAt) {
 			liveFrom = *f.From
 		}
 		live, err := h.TradeReader.QueryTrades(ctx, persist.TradeFilter{
@@ -199,9 +206,9 @@ func (h *History) QueryTrades(ctx context.Context, f persist.TradeFilter) ([]per
 	}
 
 	// Archive portion: only if live didn't already fill the page and the range
-	// reaches before the cutoff.
-	if len(combined) < need && (f.From == nil || f.From.Before(cutoff)) {
-		archiveTo := cutoff.Add(-time.Nanosecond) // strictly before the cutoff
+	// reaches before the split.
+	if len(combined) < need && (f.From == nil || f.From.Before(splitAt)) {
+		archiveTo := splitAt.Add(-time.Nanosecond) // strictly before the split
 		if f.To != nil && f.To.Before(archiveTo) {
 			archiveTo = *f.To
 		}

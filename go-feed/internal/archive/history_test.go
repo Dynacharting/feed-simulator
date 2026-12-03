@@ -92,13 +92,11 @@ func eqSeq(a, b []int64) bool {
 	return true
 }
 
-// historyFixture builds a History with fixed now (2026-06-20T12:00Z), retention
-// 2 days (cutoff 2026-06-18T12:00Z), two live trades after the cutoff, and three
-// archived trades before it.
+// historyFixture builds a History whose archive's newest day is 2026-06-16 (so
+// the live/archive split is 2026-06-17T00:00Z), two live trades after the split,
+// and three archived trades before it.
 func historyFixture(t *testing.T) (*History, *fakeLive) {
 	t.Helper()
-	now := time.Date(2026, 6, 20, 12, 0, 0, 0, time.UTC)
-
 	live := &fakeLive{trades: []persist.Trade{
 		tr(101, time.Date(2026, 6, 20, 10, 0, 0, 0, time.UTC)),
 		tr(100, time.Date(2026, 6, 19, 10, 0, 0, 0, time.UTC)),
@@ -114,7 +112,6 @@ func historyFixture(t *testing.T) (*History, *fakeLive) {
 	)
 
 	h := NewHistory(live, NewReader(NewCatalog(dir)), 2)
-	h.now = func() time.Time { return now }
 	return h, live
 }
 
@@ -127,10 +124,10 @@ func TestHistoryLiveOnly(t *testing.T) {
 	if !eqSeq(mnSeq(got), []int64{101, 100}) {
 		t.Errorf("live-only page = %v, want [101 100]", mnSeq(got))
 	}
-	// Live query was bounded at the cutoff.
-	cutoff := time.Date(2026, 6, 18, 12, 0, 0, 0, time.UTC)
-	if live.lastFrom == nil || !live.lastFrom.Equal(cutoff) {
-		t.Errorf("live From = %v, want cutoff %v", live.lastFrom, cutoff)
+	// Live query was bounded at the split: the day after the newest archived day.
+	split := time.Date(2026, 6, 17, 0, 0, 0, 0, time.UTC)
+	if live.lastFrom == nil || !live.lastFrom.Equal(split) {
+		t.Errorf("live From = %v, want split %v", live.lastFrom, split)
 	}
 }
 
@@ -148,7 +145,7 @@ func TestHistoryFallthroughMerge(t *testing.T) {
 
 func TestHistoryArchiveOnly(t *testing.T) {
 	h, live := historyFixture(t)
-	to := time.Date(2026, 6, 17, 0, 0, 0, 0, time.UTC) // entirely before the cutoff
+	to := time.Date(2026, 6, 16, 23, 0, 0, 0, time.UTC) // entirely before the split (06-17T00:00Z)
 	got, err := h.QueryTrades(context.Background(), persist.TradeFilter{SymbolLocate: 1, To: &to, Limit: 2})
 	if err != nil {
 		t.Fatalf("QueryTrades: %v", err)
@@ -194,7 +191,7 @@ func TestHistoryNoHoleAtArchiveBoundary(t *testing.T) {
 	)
 	h := NewHistory(live, NewReader(NewCatalog(dir)), 2)
 
-	want :=[]int64{301, 300, 202, 201, 200, 100}
+	want := []int64{301, 300, 202, 201, 200, 100}
 	got, err := h.QueryTrades(context.Background(), persist.TradeFilter{SymbolLocate: 1, Limit: 100})
 	if err != nil {
 		t.Fatalf("QueryTrades: %v", err)
