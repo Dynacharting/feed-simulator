@@ -172,7 +172,8 @@ requested symbol you are subscribed to:
   to; a symbol you are not subscribed to is skipped (its live messages would never reach you).
 - Unlike other frames it is never dropped: if your send buffer cannot take it, the server closes
   the connection with code 1013 and a reason, rather than leave you applying live messages to
-  orders you were never sent.
+  orders you were never sent. Live messages *after* it are still ordinary frames and are dropped
+  when your buffer is full, which leaves a rebuilt book wrong; request the book again to recover.
 - Binary: type `G` (unused by ITCH 5.0). `Type(1) StockLocate(2) TrackingNum(2) Timestamp(6)
   Stock(8) OrderCount(2)`, then per order `OrderRef(8) Side(1) Shares(4) Price(4)`. The `decoder`
   tool prints it.
