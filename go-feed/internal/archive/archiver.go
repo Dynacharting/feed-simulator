@@ -14,6 +14,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/ndrandal/feed-simulator/go-feed/internal/persist"
 )
 
 // Archiver periodically moves old trades from PostgreSQL to local gzipped NDJSON
@@ -190,9 +191,18 @@ func (a *Archiver) archiveDay(ctx context.Context, day, next time.Time) (int, er
 		return 0, err
 	}
 
-	if _, err := a.pool.Exec(ctx,
-		`DELETE FROM trades WHERE executed_at >= $1 AND executed_at < $2`, day, next); err != nil {
+	tag, err := tx.Exec(ctx,
+		`DELETE FROM trades WHERE executed_at >= $1 AND executed_at < $2`, day, next)
+	if err != nil {
 		return 0, fmt.Errorf("delete archived range: %w", err)
+	}
+	if tag.RowsAffected() != int64(count) {
+		// The snapshot should make these equal; if not, keep every row live
+		// and let the next cycle rewrite the day.
+		return 0, fmt.Errorf("delete archived range: deleted %d rows, archived %d; rolled back", tag.RowsAffected(), count)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return 0, fmt.Errorf("commit delete: %w", err)
 	}
 	return count, nil
 }
@@ -279,9 +289,9 @@ func (a *Archiver) loadCursor(ctx context.Context) (time.Time, error) {
 func (a *Archiver) saveCursor(ctx context.Context, t time.Time) {
 	_, err := a.pool.Exec(ctx,
 		`INSERT INTO sim_state (key, value_time, updated_at)
-		 VALUES ('archive_cursor', $1, $2)
+		 VALUES ($3, $1, $2)
 		 ON CONFLICT (key) DO UPDATE SET value_time = EXCLUDED.value_time, updated_at = EXCLUDED.updated_at`,
-		t, time.Now())
+		t, time.Now(), persist.ArchiveCursorKey)
 	if err != nil {
 		log.Printf("trade archiver: save cursor: %v", err)
 	}
