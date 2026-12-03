@@ -356,7 +356,7 @@ func runBookRebuild(t *testing.T, format string) {
 	// Apply live messages on top until enough have gone by for every symbol.
 	snaps := 0
 	liveAfter := map[uint16]int{}
-	for snaps < len(syms) || minCount(liveAfter, syms) < 200 {
+	for snaps < len(syms) || minCount(liveAfter, syms) < 1000 {
 		e := read()
 		if e.typ == 'G' {
 			snaps++
