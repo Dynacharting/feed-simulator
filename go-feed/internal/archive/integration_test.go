@@ -442,6 +442,7 @@ func TestSweepEndsWhileTradesKeepArriving(t *testing.T) {
 		}
 	}()
 
+	time.Sleep(200 * time.Millisecond) // let late trades start arriving
 	cctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	for i := 0; i < 3; i++ {
@@ -452,6 +453,7 @@ func TestSweepEndsWhileTradesKeepArriving(t *testing.T) {
 	}
 	close(stop)
 	inserted := <-done
+	t.Logf("inserted %d trades during the cycles", inserted)
 	a.cycle(ctx) // fold in whatever arrived after the last sweep
 
 	if n := countTrades(t, pool); n != 0 {
