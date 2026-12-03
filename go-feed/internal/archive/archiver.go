@@ -135,7 +135,7 @@ func (a *Archiver) sweepStragglers(ctx context.Context, cursor time.Time) error 
 			return nil
 		}
 		day := dayUTC(*oldest)
-		from = time.Time{}
+		from = day.AddDate(0, 0, 1)
 		n, err := a.archiveDay(ctx, day, nil)
 		if err != nil {
 			log.Printf("trade archiver: late trades for %s left live: %v", day.Format("2006-01-02"), err)
