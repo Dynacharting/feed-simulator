@@ -65,6 +65,17 @@ func (a *Archiver) cycle(ctx context.Context) {
 		return
 	}
 
+	// First fold in stragglers: trades that committed into a day after that day
+	// was archived. They are behind the history split (so the API cannot see
+	// them) and behind the cursor (so retention may delete them), so they must
+	// reach their day-file before anything else (ENC-1934).
+	if !cursor.IsZero() {
+		if err := a.sweepStragglers(ctx, cursor); err != nil {
+			log.Printf("trade archiver: stragglers: %v", err)
+			return
+		}
+	}
+
 	// Archive whole UTC days that are fully older than maxAge, one day at a time.
 	// Day-alignment means each day-file is written exactly once with its complete
 	// contents, and streaming a single day keeps memory bounded (no whole-window
@@ -88,7 +99,7 @@ func (a *Archiver) cycle(ctx context.Context) {
 		}
 
 		next := day.AddDate(0, 0, 1)
-		n, err := a.archiveDay(ctx, day, next)
+		n, err := a.archiveDay(ctx, day, &next)
 		if err != nil {
 			log.Printf("trade archiver: archive %s: %v", day.Format("2006-01-02"), err)
 			return
@@ -96,11 +107,40 @@ func (a *Archiver) cycle(ctx context.Context) {
 		if n > 0 {
 			log.Printf("trade archiver: archived %d trades for %s", n, day.Format("2006-01-02"))
 		}
-		a.saveCursor(ctx, next)
 		day = next
 	}
 
 	a.rotate()
+}
+
+// sweepStragglers archives every live trade older than the cursor, one day at
+// a time, merging each into its existing day-file. Each pass removes that day's
+// stragglers from the live table, so the loop ends.
+func (a *Archiver) sweepStragglers(ctx context.Context, cursor time.Time) error {
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		var oldest *time.Time
+		if err := a.pool.QueryRow(ctx,
+			`SELECT min(executed_at) FROM trades WHERE executed_at < $1`, cursor).Scan(&oldest); err != nil {
+			return fmt.Errorf("min straggler: %w", err)
+		}
+		if oldest == nil {
+			return nil
+		}
+		day := dayUTC(*oldest)
+		n, err := a.archiveDay(ctx, day, nil)
+		if err != nil {
+			return fmt.Errorf("archive %s: %w", day.Format("2006-01-02"), err)
+		}
+		log.Printf("trade archiver: merged %d late trades into %s", n, day.Format("2006-01-02"))
+		if n == 0 {
+			// The rows seen by min() were gone by the time the day was read
+			// (another writer). Nothing to do; avoid spinning.
+			return nil
+		}
+	}
 }
 
 // dayUTC truncates t to UTC midnight.
