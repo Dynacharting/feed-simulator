@@ -1,6 +1,7 @@
 package itch
 
 import (
+	"reflect"
 	"testing"
 	"time"
 )
@@ -182,7 +183,7 @@ func TestClockRolloverAtSessionStart(t *testing.T) {
 	if len(rolls) != 1 || !rolls[0].InPlace || rolls[0].Before != 0 {
 		t.Fatalf("rollovers = %+v, want one InPlace at index 0", rolls)
 	}
-	if rolls[0].Msg != msgs[0] {
+	if !reflect.DeepEqual(rolls[0].Msg, msgs[0]) {
 		t.Fatalf("rollover msg %+v is not the in-place session start %+v", rolls[0].Msg, msgs[0])
 	}
 
