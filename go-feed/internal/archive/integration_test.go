@@ -411,7 +411,13 @@ func TestSweepEndsWhileTradesKeepArriving(t *testing.T) {
 	if _, err := pool.Exec(ctx, `TRUNCATE trades; TRUNCATE sim_state;`); err != nil {
 		t.Fatalf("truncate: %v", err)
 	}
-	insertTrade(t, pool, 1, 1, "NEXO", time.Now().UTC())
+	// A big day, so each sweep pass takes long enough for new trades to arrive.
+	if _, err := pool.Exec(ctx,
+		`INSERT INTO trades (match_number, symbol_locate, ticker, price, shares, aggressor, executed_at)
+		 SELECT g, 1, 'NEXO', 100, 10, 'B', now() - g * interval '1 microsecond'
+		 FROM generate_series(1, 20000) g`); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
 	dir := t.TempDir()
 	a := New(pool, dir, 4, 6, -48)
 	a.cycle(ctx) // cursor is now beyond today
@@ -419,11 +425,11 @@ func TestSweepEndsWhileTradesKeepArriving(t *testing.T) {
 	stop := make(chan struct{})
 	done := make(chan int64)
 	go func() {
-		mn := int64(100)
+		mn := int64(1_000_000)
 		for {
 			select {
 			case <-stop:
-				done <- mn - 100
+				done <- mn - 1_000_000
 				return
 			default:
 			}
@@ -464,7 +470,7 @@ func TestSweepEndsWhileTradesKeepArriving(t *testing.T) {
 			seen[mn] = true
 		}
 	}
-	if want := int(inserted) + 1; len(seen) != want {
+	if want := int(inserted) + 20000; len(seen) != want {
 		t.Fatalf("archived %d trades, want %d", len(seen), want)
 	}
 }
