@@ -1,6 +1,7 @@
 package archive
 
 import (
+	"bufio"
 	"compress/gzip"
 	"context"
 	"encoding/json"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/ndrandal/feed-simulator/go-feed/internal/persist"
 )
@@ -458,15 +460,19 @@ func (a *Archiver) loadCursor(ctx context.Context) (time.Time, error) {
 	return t, nil
 }
 
-func (a *Archiver) saveCursor(ctx context.Context, t time.Time) {
-	_, err := a.pool.Exec(ctx,
+// execer is what upsertCursor needs: a pool or a transaction.
+type execer interface {
+	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
+}
+
+// upsertCursor records t as the start of the first day not yet archived.
+func upsertCursor(ctx context.Context, q execer, t time.Time) error {
+	_, err := q.Exec(ctx,
 		`INSERT INTO sim_state (key, value_time, updated_at)
-		 VALUES ($3, $1, $2)
+		 VALUES ($1, $2, now())
 		 ON CONFLICT (key) DO UPDATE SET value_time = EXCLUDED.value_time, updated_at = EXCLUDED.updated_at`,
-		t, time.Now(), persist.ArchiveCursorKey)
-	if err != nil {
-		log.Printf("trade archiver: save cursor: %v", err)
-	}
+		persist.ArchiveCursorKey, t)
+	return err
 }
 
 // rotate deletes the oldest archive files until total size is under maxBytes.

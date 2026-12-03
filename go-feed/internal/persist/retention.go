@@ -9,17 +9,14 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-// ArchiveCursorKey is the sim_state key under which the archiver records the
-// start of the first day it has NOT yet archived. Every trade before it is in a
-// committed day-file.
-const ArchiveCursorKey = "archive_cursor"
-
 // RunRetention periodically deletes trades older than the retention period.
 // Blocks until ctx is cancelled. Pass retentionDays <= 0 to disable.
 //
-// archiving says whether the archiver is running. When it is, retention never
-// deletes a trade the archiver has not yet saved: the cutoff is held at the
-// archiver's cursor, and nothing is deleted until a cursor exists (ENC-1934).
+// archiving says whether the archiver is running. When it is, retention deletes
+// nothing: the archiver deletes exactly the rows it writes to a day-file, in the
+// same transaction, so any row retention could still find is one that is not
+// archived. The archiver alone bounds the live table then, and the size log
+// below keeps running (ENC-1934).
 func RunRetention(ctx context.Context, store *Store, retentionDays int, archiving bool) {
 	if retentionDays <= 0 {
 		log.Println("trade retention disabled (keep forever)")
@@ -27,8 +24,13 @@ func RunRetention(ctx context.Context, store *Store, retentionDays int, archivin
 	}
 
 	interval := 1 * time.Hour
-	log.Printf("trade retention: pruning trades older than %d days every %v (storage budget %d GiB, held at the archive cursor: %v)",
-		retentionDays, interval, SizeBudgetBytes>>30, archiving)
+	if archiving {
+		log.Printf("trade retention: archiving is on, so nothing is pruned; the archiver moves old days out (size logged every %v, budget %d GiB)",
+			interval, SizeBudgetBytes>>30)
+	} else {
+		log.Printf("trade retention: pruning trades older than %d days every %v (storage budget %d GiB)",
+			retentionDays, interval, SizeBudgetBytes>>30)
+	}
 
 	mon := &sizeMonitor{}
 

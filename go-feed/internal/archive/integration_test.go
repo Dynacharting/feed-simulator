@@ -103,7 +103,9 @@ func TestRetentionNeverDeletesUnarchivedTrades(t *testing.T) {
 	// Cursor at the start of dayA: days before it are archived, dayA is not.
 	// A trade before the cursor goes; the unarchived aged trade stays.
 	a := New(pool, t.TempDir(), 4, 6, 24)
-	a.saveCursor(ctx, dayA)
+	if err := upsertCursor(ctx, pool, dayA); err != nil {
+		t.Fatalf("cursor: %v", err)
+	}
 	insertTrade(t, pool, 0, 1, "NEXO", dayA.Add(-time.Hour))
 	if _, err := persist.PruneBefore(ctx, pool, cutoff, true); err != nil {
 		t.Fatalf("prune: %v", err)
