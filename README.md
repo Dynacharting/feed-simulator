@@ -366,7 +366,7 @@ At most one iceberg and one large order are active per symbol at a time
 
 | Regime | Default rate / step | ≈ per ordinary symbol | Wire signature |
 |--------|--------------------|---------------------|----------------|
-| Sweep | `0.002` | one per 50 s | One aggressor reaches 2, 3 or 4 levels; it aims for those with probability 65/25/10%. It takes every order on each level before the last, and part or all of the front order on the last level. The result is a run of `order_executed` on one side, at ≥ 2 prices, sharing one timestamp, with consecutive match numbers. It stops short at a level holding an iceberg or large order, and it always leaves one more level standing behind the last, so a side is never emptied. If fewer than 2 levels qualify on either side, there is no sweep (`regimes.go:199-266`) |
+| Sweep | `0.002` | one per 50 s | One aggressor reaches 2, 3 or 4 levels; it aims for those with probability 65/25/10%. It takes every order on each level before the last, and part or all of the front order on the last level. The result is a run of `order_executed` on one side, at ≥ 2 prices, sharing one timestamp, with consecutive match numbers. It skips the side a running iceberg is on, stops short at a level holding a regime order, and it always leaves one more level standing behind the last, so a side is never emptied. If fewer than 2 levels qualify on either side, there is no sweep (`regimes.go:199-266`) |
 | Iceberg | `0.001` (start, while none is active) | at most one per 100 s | Two displayed slices of 200-500 shares join the touch, improving it by a tick when the spread allows. They are backed by a hidden reserve of about 4x the level's displayed size. While the level is the touch, an aggressor trades against it on about 60% of steps. Each slice executed away is reloaded with a new `add_order` at the same price in the same batch. It ends in one of three ways: it loses the touch, it reaches 200 steps (both pull the slices), or its reserve runs out, which leaves the last slices resting as ordinary orders (`regimes.go:282-430`) |
 | Fleeting | `0.004` | one per 25 s | A burst of 2-6 adds, each 1-3 ticks from the engine price on one side, and every one deleted (`order_delete`) within the same batch (`regimes.go:436-475`) |
 | Large order | `0.001` (start, while none is active) | at most one per 100 s | One order of 8 000-25 000 shares joins the touch and rests 30-150 steps. Then, with even odds, it is either pulled (`order_delete`) or traded away by aggressive chunks of 1 000-5 000 shares that take everything ahead of it. If that has not finished within 100 steps, the rest is pulled. Chunks reach only 3 levels deep. Ordinary flow can also fill it meanwhile (`regimes.go:478-560`) |
@@ -428,11 +428,13 @@ The seed fixes where the generator starts, not what the feed emits.
 ## REST API
 
 The routes below answer JSON. Their errors are `{"error": "<message>"}` with an HTTP status
-(`go-feed/internal/api/api.go:67-77`). Three responses are not JSON:
+(`go-feed/internal/api/api.go:67-77`). Four responses are not JSON:
 
 - A CORS `OPTIONS` preflight gets an empty 204 (`go-feed/cmd/feedsim/main.go:262-264`).
 - An unknown path gets Go `ServeMux`'s plain-text 404.
 - A wrong method gets Go `ServeMux`'s plain-text 405.
+- A request to `/feed` without a WebSocket upgrade gets the upgrader's plain-text 400
+  (`go-feed/internal/session/handler.go:36-40`).
 
 | Endpoint | Returns |
 |----------|-------------|
