@@ -1,36 +1,61 @@
 # go-feed
 
-Realistic market feed simulator. Streams ITCH 5.0 order book and trade data over WebSocket. 30 symbols across 8 sectors.
+A synthetic market-feed simulator. It runs a random-walk price for each of 30 made-up US-equity
+symbols, drives an order book per symbol off that price, and streams the book as ITCH 5.0 messages
+(JSON or binary) over a WebSocket. Every fill is written to PostgreSQL, and a small REST API serves
+the trade log, candles and current book back.
 
-**The feed is live and publicly hosted — no setup required.** Just connect and subscribe:
+Nothing here comes from a real market. Every number is computed in this process from a
+pseudo-random generator (`go-feed/internal/engine/random.go`). The module has two direct
+dependencies, `gorilla/websocket` and `jackc/pgx/v5` (`go-feed/go.mod`).
 
-- **WebSocket:** `wss://feed-sim.v3m.xyz/feed`
-- **REST API:** `https://feed-sim.v3m.xyz/api/`
-- **Health:** `https://feed-sim.v3m.xyz/health`
+**How to read this file.** Every behavioural statement cites the code that does it as
+`path:line`. All paths are relative to this repository's root. Line numbers are as of the commit
+that last edited this README. If a statement here and the code disagree, the code is right and
+this file has a bug.
 
 ---
 
-## Connect to the Feed
+## Where to connect
 
-### WebSocket — live order book + trades
+| | Local (`./feedsim`, default port) | Hosted |
+|---|---|---|
+| WebSocket | `ws://localhost:8100/feed` | `wss://feed-sim.v3m.xyz/feed` |
+| REST | `http://localhost:8100/api/` | `https://feed-sim.v3m.xyz/api/` |
+| Health | `http://localhost:8100/health` | `https://feed-sim.v3m.xyz/health` |
 
-Subscribe to a symbol and start receiving order book messages immediately. No API key, no auth, no setup:
+The server mounts `/feed`, `/health` and the `/api/...` routes on one `http.ServeMux`
+(`go-feed/cmd/feedsim/main.go:129-139`, `go-feed/internal/api/api.go:56-65`). It listens on
+`FEED_HOST:FEED_PORT`, default `0.0.0.0:8100` (`go-feed/internal/config/config.go:53-54`).
 
-**JavaScript:**
+There is no authentication on any route. Every WebSocket origin is accepted
+(`go-feed/internal/session/handler.go:23`). Every HTTP response carries
+`Access-Control-Allow-Origin: *` (`go-feed/cmd/feedsim/main.go:257-268`).
+
+**The hosted instance is not necessarily this code.** It is deployed by hand, and nothing in this
+repository says which commit it runs. When checked on 2026-12-02, its `/health` answered without
+the `dbSizeBytes`/`dbPctOf2GB` fields this tree returns, and `/api/history/meta` was a 404. So it
+was running an older build. Features described below may be missing there: the session date, the
+book request, and the history endpoints. Run your own instance (see [Running it](#running-it)) to
+get the behaviour this file describes.
+
+---
+
+## WebSocket feed (`/feed`)
+
+### Connect and subscribe
 
 ```javascript
-const ws = new WebSocket("wss://feed-sim.v3m.xyz/feed");
+const ws = new WebSocket("ws://localhost:8100/feed");
 ws.onopen = () => ws.send(JSON.stringify({action: "subscribe", symbols: ["NEXO"]}));
 ws.onmessage = (e) => console.log(JSON.parse(e.data));
 ```
 
-**Python** (`pip install websockets`):
-
 ```python
-import asyncio, json, websockets
+import asyncio, json, websockets   # pip install websockets
 
 async def main():
-    async with websockets.connect("wss://feed-sim.v3m.xyz/feed") as ws:
+    async with websockets.connect("ws://localhost:8100/feed") as ws:
         await ws.send(json.dumps({"action": "subscribe", "symbols": ["NEXO"]}))
         async for msg in ws:
             print(json.loads(msg))
@@ -38,123 +63,136 @@ async def main():
 asyncio.run(main())
 ```
 
-**Node.js** (`npm install ws`):
+### Control messages
 
-```javascript
-const { WebSocket } = require("ws");
-const ws = new WebSocket("wss://feed-sim.v3m.xyz/feed");
-ws.on("open", () => ws.send(JSON.stringify({action: "subscribe", symbols: ["NEXO"]})));
-ws.on("message", (data) => console.log(JSON.parse(data)));
-```
-
-### Control Messages
+Each control message is one JSON text frame of at most 4096 bytes
+(`go-feed/internal/session/handler.go:17,54`). The four actions are handled in
+`go-feed/internal/session/handler.go:81-135`:
 
 ```jsonc
-{"action": "subscribe", "symbols": ["NEXO", "VALT"]}  // subscribe to specific symbols
-{"action": "subscribe", "symbols": ["*"]}               // subscribe to all 30
-{"action": "unsubscribe", "symbols": ["NEXO"]}          // unsubscribe
-{"action": "format", "format": "binary"}                 // switch to binary ITCH 5.0
-{"action": "book", "symbols": ["NEXO"]}                  // every resting order, now (see Book snapshot)
-{"action": "book", "symbols": ["*"]}                     // ... for every symbol you are subscribed to
+{"action": "subscribe",   "symbols": ["NEXO", "VALT"]}  // add symbols to your subscription
+{"action": "subscribe",   "symbols": ["*"]}              // every symbol
+{"action": "unsubscribe", "symbols": ["NEXO"]}           // remove symbols
+{"action": "format",      "format": "binary"}            // or "json" (the default)
+{"action": "book",        "symbols": ["NEXO"]}           // every resting order, now (see Book snapshot)
+{"action": "book",        "symbols": ["*"]}              // ... for every symbol you are subscribed to
 ```
 
-### Binary ITCH 5.0
+- **Unknown tickers are skipped without an error** (`go-feed/internal/session/manager.go:158-168`).
+  A subscribe whose tickers are all unknown does nothing and sends nothing
+  (`go-feed/internal/session/handler.go:87-93`).
+- **Each subscribe sends** a session start, then one `stock_directory` per symbol named in that
+  subscribe. Only after that is the subscription live
+  (`go-feed/internal/session/manager.go:251-265`).
+- **`unsubscribe` cannot narrow a `"*"` subscription.** `"*"` sets an all-symbols flag, and
+  `unsubscribe` only removes entries from the per-symbol set
+  (`go-feed/internal/session/client.go:81-105`).
+- **Bad input is ignored.** An unparseable message, an unknown action and an unknown format are
+  logged and dropped (`go-feed/internal/session/handler.go:70-74,128-133`).
+- **Ping and timeout.** The server pings every 30 s and drops a connection that sends no pong
+  for 60 s. Only a pong extends the deadline; control messages do not
+  (`go-feed/internal/session/handler.go:15-16,55-59,204-208`).
 
-The default format is JSON. Send `{"action": "format", "format": "binary"}` to switch to ITCH 5.0 binary wire format — the same encoding used by real exchange-level market data feeds.
+### Framing
 
-Each WebSocket frame contains a 2-byte big-endian length prefix followed by the message body. Prices are 4-decimal fixed-point (`uint32`, multiply by `0.0001`). Timestamps are 6-byte big-endian nanoseconds since midnight UTC.
+Every ITCH message is its own WebSocket frame (`go-feed/internal/session/manager.go:341-345`):
 
-Use this if you're building or testing a feed handler that needs to parse real-world binary market data.
+- **JSON** (the default, `go-feed/internal/session/client.go:49`): one JSON object per text frame.
+- **Binary**: one message per binary frame. The frame is a 2-byte big-endian length followed by
+  the ITCH 5.0 message body (`go-feed/internal/itch/binary.go:45-49`).
 
-### REST API — historical data
+In both formats:
 
-```bash
-curl https://feed-sim.v3m.xyz/api/symbols                              # all symbols + live prices
-curl https://feed-sim.v3m.xyz/api/book/NEXO                            # order book depth
-curl https://feed-sim.v3m.xyz/api/trades/NEXO?limit=20                 # recent trades
-curl https://feed-sim.v3m.xyz/api/trades/NEXO,ACME?limit=50            # multi-symbol trades
-curl https://feed-sim.v3m.xyz/api/trades/*                             # all symbols (market-wide)
-curl https://feed-sim.v3m.xyz/api/candles/NEXO?interval=5m&limit=50    # OHLCV candles
-curl https://feed-sim.v3m.xyz/api/stats                                # aggregate stats
-```
+- Prices are 4-decimal fixed point. Binary carries a `uint32` (multiply by `0.0001`). JSON carries
+  a string such as `"125.5000"` (`go-feed/internal/itch/messages.go:139-141`,
+  `go-feed/internal/itch/json.go:156-158`).
+- Timestamps are nanoseconds since midnight UTC. Binary uses 6 big-endian bytes
+  (`go-feed/internal/itch/binary.go:52-61`).
 
-Candle intervals: `1m`, `5m`, `15m`, `1h`, `4h`, `1d`. Filter by time range with `from` and `to` (RFC3339).
+A batch is encoded once per format and the same bytes go to every client using that format
+(`go-feed/internal/session/manager.go:170-188`).
 
-The trades endpoint accepts a single ticker (fast path), a comma-separated list (`NEXO,ACME`), or `*` for all symbols. Multi-symbol results are ordered newest-first with ticker as a stable tiebreak and bounded by the same `limit` clamp.
+### Message types
 
-#### Historical lookback (live + archive)
+The JSON field names are those in `go-feed/internal/itch/json.go:21-154`. Every message has
+`type`, `timestamp` and `stockLocate`.
 
-Single-symbol `GET /api/trades/{ticker}` transparently spans the **live retention window** and the
-**cold archive**: recent trades (within `TRADE_RETENTION_DAYS`) are served from PostgreSQL; older
-trades are streamed from the gzipped archive on disk. Callers don't choose a source — results are a
-single newest-first stream merged at the retention boundary. The archive is only read when the live
-window doesn't already satisfy the page, so recent queries never touch disk.
+| JSON `type` | ITCH | Other fields | Emitted when |
+|---|---|---|---|
+| `system_event` | `S` | `eventCode`; plus `date`, `tz` on a session start | Session start `O`, on subscribe, on format switch and at midnight (below). Also `Q` for BLITZ bursts (below) |
+| `stock_directory` | `R` | `stock`, `marketCategory`, `financialStatus`, `roundLotSize`, `roundLotsOnly` | Once per subscribed symbol, on each subscribe (`go-feed/internal/session/handler.go:138-177`) |
+| `add_order` | `A` | `stock`, `orderRef`, `side`, `shares`, `price` | An order joins the book without an MPID |
+| `add_order_mpid` | `F` | as `add_order`, plus `mpid` | An order joins the book with an MPID (`go-feed/internal/orderbook/simulator.go:448-462`) |
+| `order_executed` | `E` | `orderRef`, `shares`, `matchNumber` | A resting order is filled. This is the only message a fill produces (`go-feed/internal/orderbook/simulator.go:375-410`) |
+| `order_cancel` | `X` | `orderRef`, `shares` (cancelled) | Part of an order is cancelled |
+| `order_delete` | `D` | `orderRef` | An order leaves the book (cancel, level trim, age-out, regime pull) |
+| `order_replace` | `U` | `origOrderRef`, `orderRef`, `shares`, `price` | An order is re-priced or re-sized under a new ref |
+| `book_snapshot` | `G` (extension) | `stock`, `orders` | Only in answer to a `book` request (below) |
 
-- **Limits/paging:** `limit` is clamped to 1000 per request; merged `offset + limit` is likewise
-  bounded at 1000. For deep history, page **by time**: pass `?to=<oldest executedAt seen>` to walk
-  further back (the archive reader streams each day-file, so memory stays bounded regardless of range).
-- **Available history bounds:** `GET /api/history/meta` →
-  `{ retentionDays, archiveEnabled, archiveMinDay, archiveMaxDay }`. Archived lookback is
-  disk-limited (oldest day = `archiveMinDay`; the archiver rotates out the oldest files past
-  `ARCHIVE_MAX_GB`). Multi-symbol/`*` queries are live-only.
+The binary encoder writes the full ITCH stock-directory body. JSON carries only the fields listed
+above (`go-feed/internal/itch/binary.go:75-90`, `go-feed/internal/itch/json.go:38-48`).
 
-`GET /api/candles/{ticker}` likewise spans the boundary: bars for ranges predating the live window
-are computed by streaming and bucketing the archived trades (the same OHLCV aggregation as the live
-SQL path) and merged with live bars. The split is **day-aligned** at the newest archived day, so
-every bar is sourced from exactly one store — no split or double-counted boundary bar. The interval
-allow-list, the `before` cursor, `fill=zero`, and the 1000-row clamp all apply across the merge.
+**Defined but never sent.** `stock_trading_action` (`H`) and `trade` (`P`) have encoders
+(`go-feed/internal/itch/json.go:50-57,122-133`), but nothing in the server creates either
+message. There are no halts. Every order is displayed, so every fill is an `E`
+(`go-feed/internal/orderbook/simulator.go:378-383`).
 
-### Message Types
+**The BLITZ burst marker.** While BLITZ is in its burst phase and its intensity is above 0.9, each
+BLITZ step is followed by a `system_event` with `eventCode` `"Q"` and BLITZ's `stockLocate`
+(`go-feed/cmd/feedsim/main.go:242-250`). It goes only to clients subscribed to BLITZ, and it can
+repeat many times in a row. Treat it as a load marker, not as ITCH's once-a-day "start of market".
 
-| Type | Fields | Description |
-|------|--------|-------------|
-| `stock_directory` | `stockLocate`, `stock`, `marketCategory`, ... | Symbol metadata (sent once on subscribe) |
-| `add_order` | `orderRef`, `side`, `shares`, `price`, `stock` | New limit order placed |
-| `add_order_mpid` | Same + `mpid` | New order attributed to a market maker |
-| `order_executed` | `orderRef`, `shares`, `matchNumber` | A resting (displayed) order filled — the only message a fill produces |
-| `order_cancel` | `orderRef`, `shares` | Partial cancellation |
-| `order_delete` | `orderRef` | Full order removal |
-| `order_replace` | `origOrderRef`, `orderRef`, `shares`, `price` | Price/size modification |
-| `trade` | `orderRef`, `side`, `shares`, `price`, `matchNumber` | Non-displayed execution (ITCH `P`). Defined in the protocol; the simulator holds only displayed orders, so it never emits one |
-| `system_event` | `eventCode`; on a session start also `date`, `tz` | Market lifecycle events, and the session date (below) |
-| `stock_trading_action` | `stock`, `tradingState` | Halt/resume notifications |
+### Timestamps
 
-All messages include `timestamp` (nanoseconds since midnight UTC) and `stockLocate`. Each message carries its own timestamp, non-decreasing along a connection's stream within one session date; the executions of one aggressive order share one.
+Each message's timestamp comes from one server-wide clock under one lock, and each message is
+enqueued in stamp order (`go-feed/internal/session/manager.go:196-230`,
+`go-feed/internal/itch/clock.go:69-95`):
+
+- **Within one session date, timestamps on a connection never decrease.**
+- **Every message gets a fresh, strictly greater timestamp,** except that the executions of one
+  aggressive order share one timestamp (`go-feed/internal/itch/clock.go:74-77`).
+- **The timestamp is wall-clock time** when the message is stamped, not a simulated clock
+  (`go-feed/internal/itch/clock.go:40,101-105`).
 
 #### Session date (extension to ITCH JSON)
 
-A `timestamp` is a time of day; the **session start** message says which day. It is a market-wide
-`system_event` with `eventCode` `"O"` (Start of Messages) and `stockLocate` `0`, plus two fields
-standard ITCH does not have:
+A `timestamp` is a time of day. The **session start** message says which day it is. It is a
+market-wide `system_event` with `eventCode` `"O"` and `stockLocate` `0`, plus two fields that
+standard ITCH does not have (`go-feed/internal/itch/messages.go:107-114`,
+`go-feed/internal/itch/json.go:30-35`):
 
 ```json
 {"type":"system_event","eventCode":"O","stockLocate":0,"timestamp":13287284657891,"date":"2026-12-02","tz":"UTC"}
 ```
 
-- `date` is `YYYY-MM-DD`: the day whose midnight every following `timestamp` counts from, in zone `tz`
-  (always `UTC`). `date` + `timestamp` is the message's instant; the server derives both from one
-  clock reading.
-- **On subscribe** it is the first message, before the `stock_directory` burst and before any
-  market data for that subscription.
-- **At midnight** a new one is sent to every subscribed client, whatever its symbols, before its
-  first message of the new day. `timestamp` restarts near zero after it.
-- **On a format switch** by a subscribed client, a fresh one is sent in the new format.
-- Binary clients receive the same message as the plain 12-byte ITCH system event `O`, without the
-  date.
-- Like every frame, it is dropped if the client's send buffer is full.
+- **`date` and `tz`.** `date` is `YYYY-MM-DD`: the day whose midnight every following `timestamp`
+  counts from. `tz` is always `UTC`. The server derives both `date` and `timestamp` from one clock
+  reading (`go-feed/internal/itch/clock.go:101-120`).
+- **On subscribe**, it is the first message, before the `stock_directory` burst and before any
+  market data (`go-feed/internal/session/manager.go:251-265`).
+- **At midnight**, a new one goes to every client with any subscription, before that client's
+  first message of the new day. `timestamp` then restarts near zero
+  (`go-feed/internal/session/manager.go:216-229,328-337`).
+- **On a format switch** by a subscribed client, a fresh one is sent in the new format
+  (`go-feed/internal/session/manager.go:270-277`).
+- **Binary clients** receive it as the plain 12-byte ITCH system event `O`, without the date
+  (`go-feed/internal/itch/binary.go:63-73`).
+- **It is never silently dropped.** If it cannot be queued because your send buffer is full, the
+  server closes the connection with code 1013 and a reason. Reconnect and resubscribe
+  (`go-feed/internal/session/manager.go:347-396`).
 
 #### Book snapshot (extension to ITCH)
 
-`/api/book/{ticker}` is aggregated depth (L2) and is not tied to any point in the stream, so a client
-that joins mid-session cannot build an order-by-order (L3) book from it: later executions, cancels
-and replaces name orders it never saw. Instead, ask the feed itself:
+`/api/book/{ticker}` is aggregated depth (L2) and is not tied to any point in the stream. So a
+client that joins mid-session cannot build an order-by-order (L3) book from it: later executions,
+cancels and replaces name orders it never saw. Instead, ask the feed itself:
 
 ```json
 {"action":"book","symbols":["NEXO"]}
 ```
 
-and the feed answers, on the same connection and in your format, with one `book_snapshot` per
-requested symbol you are subscribed to:
+The feed answers on the same connection and in your format. It sends one `book_snapshot` for each
+requested symbol you are subscribed to (`go-feed/internal/session/manager.go:92-132`):
 
 ```json
 {"type":"book_snapshot","timestamp":34200000000123,"stockLocate":1,"stock":"NEXO",
@@ -162,339 +200,588 @@ requested symbol you are subscribed to:
            {"orderRef":12,"side":"S","shares":100,"price":"125.5100"}]}
 ```
 
-- `orders` is every order resting on the book: bids best price first, then asks best price first,
-  each price level in time priority (oldest first). An empty book is `[]`.
-- **It is stamped at its point in your stream.** It is the book after every message for that symbol
-  that reached you before it, and before every one after it; `timestamp` comes from the same clock
-  as every other message, so it sits strictly between them. To rebuild: replace your book for
-  `stockLocate` with `orders`, discard that symbol's earlier messages, and apply everything after.
-- **On demand only.** Subscribing does not send one. `"*"` means every symbol you are subscribed
-  to; a symbol you are not subscribed to is skipped (its live messages would never reach you).
-- Unlike other frames it is never dropped: if your send buffer cannot take it, the server closes
-  the connection with code 1013 and a reason, rather than leave you applying live messages to
-  orders you were never sent. Live messages *after* it are still ordinary frames and are dropped
-  when your buffer is full, which leaves a rebuilt book wrong; request the book again to recover.
-- Binary: type `G` (unused by ITCH 5.0). `Type(1) StockLocate(2) TrackingNum(2) Timestamp(6)
-  Stock(8) OrderCount(2)`, then per order `OrderRef(8) Side(1) Shares(4) Price(4)`. The `decoder`
-  tool prints it.
+- **`orders`** is every order resting on the book: bids best price first, then asks best price
+  first, each price level oldest first (`go-feed/internal/orderbook/book.go:225`). An empty book
+  is `[]`.
+- **It is stamped at its point in your stream.** It is the book after every message for that
+  symbol that reached you before it, and before every one after it. It is taken under the same
+  lock that ties each book change to its broadcast
+  (`go-feed/internal/session/manager.go:76-90,116-132`).
+  - **To rebuild:** replace your book for `stockLocate` with `orders`, discard that symbol's
+    earlier messages, and apply everything after.
+- **On demand only.** Subscribing does not send one.
+  - `"*"` means every symbol you are subscribed to.
+  - A symbol you are not subscribed to is skipped, because its live messages would never reach
+    you (`go-feed/internal/session/handler.go:102-118`).
+- **It is never silently dropped.** If your send buffer cannot take it, the server closes the
+  connection with code 1013 and a reason. That beats leaving you to apply live messages to orders
+  you were never sent.
+  - Live messages *after* it are ordinary frames, and are dropped when your buffer is full. That
+    leaves a rebuilt book wrong; request the book again to recover.
+- **Binary:** type `G`, which ITCH 5.0 does not use.
+  - Header: `Type(1) StockLocate(2) TrackingNum(2) Timestamp(6) Stock(8) OrderCount(2)`.
+  - Then, per order: `OrderRef(8) Side(1) Shares(4) Price(4)`
+    (`go-feed/internal/itch/binary.go:240`).
+  - The `decoder` tool prints it.
 
+### Slow clients
 
-### REST API Reference
+Each client has a send buffer of `SEND_BUFFER` frames, default 4096
+(`go-feed/internal/config/config.go:65`, `go-feed/internal/session/client.go:51`). When it is
+full:
 
-All endpoints return JSON. Errors return `{"error": "message"}` with the appropriate HTTP status code.
-
-| Endpoint | Description |
-|----------|-------------|
-| `GET /api/symbols` | All symbols with live prices and top-of-book |
-| `GET /api/symbols/{ticker}` | Single symbol detail |
-| `GET /api/book/{ticker}` | Order book depth (10 levels per side) |
-| `GET /api/trades/{ticker}` | Paginated trades, newest first (max 1000). `{ticker}` may be a single symbol, a comma-separated list, or `*` for all |
-| `GET /api/candles/{ticker}` | OHLCV bars from trade history |
-| `GET /api/stats` | Runtime and aggregate statistics |
-| `GET /api/history/meta` | Available history: retention window + archived date bounds |
-| `GET /health` | Health check |
-
-Query parameters for trades and candles:
-
-| Param | Type | Default | Description |
-|-------|------|---------|-------------|
-| `limit` | int | 100 | Number of results. Values above 1000 clamp to 1000; values ≤ 0 fall back to the default |
-| `offset` | int | 0 | Pagination offset (trades only); negative values floor at 0 |
-| `from` | RFC3339 | — | Start of time range |
-| `to` | RFC3339 | — | End of time range |
-| `interval` | string | `1m` | Candle bar size: `1m`, `5m`, `15m`, `1h`, `4h`, `1d` |
-| `before` | RFC3339 | — | Candle pagination cursor: returns buckets starting strictly before this instant (newest-first) |
-| `fill` | string | — | Candles only: `zero` emits zero-volume bars for empty buckets across the range; omit (or `none`) to skip gaps |
-
-Malformed `limit`/`offset`/`from`/`to`/`interval`/`before`/`fill` values are rejected with `400 Bad Request` rather than being silently ignored.
-
-**Candle pagination:** when a candle page is full (`limit` rows returned) the response carries an `X-Next-Cursor` header with the oldest bucket's timestamp. Pass it back as `?before=<cursor>` to fetch the next older page. Candles are computed on the fly (no rollup table) and capped at 1000 rows per page, including zero-filled bars.
-
-### Decoder Tool
-
-A companion CLI for inspecting the raw feed:
-
-```bash
-go build -o decoder ./cmd/decoder
-
-# Subscribe to all symbols in binary mode (default)
-./decoder
-
-# Subscribe to specific symbols in JSON mode
-./decoder -symbols BLITZ,NEXO -json
-
-# Print message rate stats every 5 seconds
-./decoder -stats 5
-
-# Show hex dump alongside decoded output
-./decoder -hex
-```
-
-| Flag | Default | Description |
-|------|---------|-------------|
-| `-url` | `ws://localhost:8100/feed` | WebSocket endpoint |
-| `-symbols` | `*` | Comma-separated tickers or `*` for all |
-| `-json` | `false` | Request JSON format instead of binary |
-| `-stats` | `0` | Print msg/sec stats every N seconds (0 = off) |
-| `-hex` | `false` | Print raw hex alongside decoded output |
-
-### Symbols
-
-30 symbols across 8 sectors with varying volatility:
-
-| Sector | Symbols | Volatility |
-|--------|---------|------------|
-| Tech | NEXO, QBIT, FLUX, SYNK, PULS, CYRA | 1.2x - 1.7x |
-| Finance | LEDG, VALT, CRDT, MNTX, FNDX | 0.6x - 0.9x |
-| Healthcare | HELX, CURA, GENX, BIOS | 0.5x - 0.7x |
-| Energy | VOLT, SOLR, FUSE, WATT | 1.0x - 1.2x |
-| Consumer | BRND, LUXE, DLVR, RSTK | 0.7x - 0.9x |
-| Industrial | FORG, BLDR, MACH, ALOY | 1.0x - 1.2x |
-| Stress | BLITZ | 2.0x |
-| ETF | MKTS, GRWT | 0.4x - 0.5x |
-
-BLITZ is the stress symbol. It cycles through three phases with variable tick rates: calm (10-50ms), active (2-10ms), and burst (1-2ms). The transitions follow a sine wave with a random walk overlay.
+- **Ordinary frames are dropped** and counted (`go-feed/internal/session/client.go:138-151`).
+- **A session start or a book snapshot** that cannot be queued closes the connection instead
+  (above).
 
 ---
 
-## Self-Hosting (optional)
+## What the simulator does
 
-Everything below is only needed if you want to run your own instance. The public feed at `wss://feed-sim.v3m.xyz/feed` requires no setup.
+### Symbols
 
-### Quick Start
+There are 30 hard-coded symbols, with locate codes 1-30 (`go-feed/internal/symbol/symbol.go:30-78`).
+Each symbol has:
+
+- a sector label
+- a base price
+- a tick size of `0.01`
+- a volatility multiplier
+
+| Sector label | Symbols | Volatility multiplier |
+|--------|---------|------------|
+| Tech | NEXO, QBIT, FLUX, SYNK, PULS, CYRA | 1.2 - 1.7 |
+| Finance | LEDG, VALT, CRDT, MNTX, FNDX | 0.6 - 0.9 |
+| Healthcare | HELX, CURA, GENX, BIOS | 0.5 - 0.7 |
+| Energy | VOLT, SOLR, FUSE, WATT | 1.0 - 1.2 |
+| Consumer | BRND, LUXE, DLVR, RSTK | 0.7 - 0.9 |
+| Industrial | FORG, BLDR, MACH, ALOY | 1.0 - 1.2 |
+| Stress | BLITZ | 2.0 |
+| ETF | MKTS, GRWT | 0.4 - 0.5 |
+
+The sector label shows in `/api/symbols` and is stored in the `symbols` table. As
+[Price model](#price-model) explains, it does not make symbols move together.
+
+### Runners
+
+Each symbol has its own goroutine (`go-feed/cmd/feedsim/main.go:105-112`):
+
+- **The 29 ordinary symbols** step on a 100 ms ticker (`go-feed/internal/config/config.go:83`,
+  `go-feed/cmd/feedsim/main.go:164-197`). Each step:
+  1. advances the price once;
+  2. runs 1-3 book actions, the count being `1 + (resting orders mod 3)`
+     (`go-feed/cmd/feedsim/main.go:180-186`);
+  3. then runs the behaviour regimes.
+- **BLITZ** steps on a variable interval set by its stress controller
+  (`go-feed/cmd/feedsim/main.go:200-254`, see [BLITZ](#blitz)).
+
+The book change and its broadcast happen as one step under the symbol's lock
+(`go-feed/cmd/feedsim/main.go:188-194`, `go-feed/internal/session/manager.go:76-90`).
+
+### Price model
+
+Each step multiplies the price by `exp(vol * z)` and rounds the result to the tick
+(`go-feed/internal/engine/market.go:58-89`):
+
+```
+vol = 0.02 / sqrt(86400) * volatilityMultiplier      (market.go:70)
+z   = 0.6 * sectorShock + 0.4 * idiosyncraticShock    (market.go:73-75; both standard normal)
+price = round(price * exp(vol * z) / tick) * tick,  floored at one tick   (market.go:82-85)
+```
+
+Drift is zero (`go-feed/internal/engine/market.go:13`). The price path is driven by the generator
+alone: `Tick` never reads the book, so trades do not move it. The book follows the price, because
+new orders are placed around it (below).
+
+What this model does **not** do:
+
+- **There is no cross-symbol (sector) correlation.**
+  - Every runner calls `GenerateSectorShocks()` immediately before its own `Tick`
+    (`go-feed/cmd/feedsim/main.go:174,177,230,233`).
+  - That call redraws every sector's shock (`go-feed/internal/engine/market.go:48-54`).
+  - So the "sector" shock a symbol uses is drawn for that symbol's step, and is not shared with
+    its sector's other symbols.
+  - Two runners can still interleave and occasionally read the same draw. That is a race, not a
+    design.
+  - The engine would correlate a sector if one shock were drawn per cycle for all symbols. Its
+    unit test drives it that way (`go-feed/internal/engine/market_test.go:57-107`), but the server
+    does not.
+- **It is not calibrated to 2% daily volatility**, although the constant is named that way
+  (`go-feed/internal/engine/market.go:11`). Three things make the realised volatility differ:
+  - **Step rate.** The per-step scale assumes one step per second (`ticksPerDay = 86400`,
+    `go-feed/internal/engine/market.go:14`). Ordinary symbols step every 100 ms, and BLITZ steps
+    every 1-50 ms.
+  - **Blended shock.** The 0.6/0.4 blend of two independent normals has a standard deviation of
+    about 0.72, not 1.
+  - **Rounding.** Rounding to the tick discards any step smaller than half a tick, instead of
+    accumulating it. Low-priced, low-multiplier symbols are therefore close to frozen. For
+    example, BIOS (55.25, multiplier 0.5) has a per-step standard deviation of about $0.0014,
+    against a half-tick of $0.005 (about 3.7σ). Its price changes on roughly 0.02% of steps.
+
+### Order book
+
+Each symbol has a price-time priority book (`go-feed/internal/orderbook/book.go`):
+
+- **At most 10 price levels per side** (`go-feed/internal/orderbook/book.go:11`). An insert that
+  makes an 11th level trims the farthest level and publishes an `order_delete` for each order on
+  it (`go-feed/internal/orderbook/simulator.go:206-231`).
+- **At most 12 orders per level.** A level pushed past 12 ages out its oldest eligible order as
+  an `order_delete` (`go-feed/internal/orderbook/book.go:23`,
+  `go-feed/internal/orderbook/simulator.go:233-262`).
+- **On a fresh start**, each side is seeded with 10 levels one tick apart around the base price,
+  with 3 orders per level (`go-feed/internal/orderbook/simulator.go:67-118`). Each order is
+  100-1000 shares, rounded down to round lots, and 30% carry an MPID.
+- **On restart**, the book is loaded from the last snapshot instead
+  (`go-feed/cmd/feedsim/main.go:78-91`).
+
+Each book action is picked by weight (`go-feed/internal/orderbook/simulator.go:11-17,122-146`):
+
+| Action | Weight | What it does |
+|--------|--------|-------------|
+| Add | 30% | One order on a random side, 1-10 ticks from the engine price, 100-1000 shares. 20% carry an MPID (`simulator.go:170-204`) |
+| Cancel | 20% | A random resting order. An order of ≥ 200 shares is partly cancelled (`order_cancel`, whole lots, at least one lot left) 35% of the time. Otherwise the order is deleted (`order_delete`) (`simulator.go:264-314`) |
+| Replace | 15% | A random order moves -2..+2 ticks and gets a new size of 100-1000 shares, as `order_replace` (`simulator.go:316-373`) |
+| Trade | 15% | An aggressor on a random side fills part or all of the **first order at the opposite touch**, 100 shares up to its size (`simulator.go:384-410`) |
+| Replenish | 20% | One order 1-5 ticks from the engine price, 200-1000 shares. 25% carry an MPID (`simulator.go:412-446`) |
+
+Rules that apply to these actions:
+
+- **Resting orders never cross the book.** A resting order priced at or through the far touch is
+  pulled back to one tick inside it (`go-feed/internal/orderbook/simulator.go:148-168`).
+- **Regime orders are exempt.** Random cancels and replaces skip orders owned by a running regime
+  (`go-feed/internal/orderbook/simulator.go:281,332`).
+- **MPIDs** are drawn from `GSCO, MSCO, JPMS, CITI, BARK, SUSQ, VIRT, CITD`
+  (`go-feed/internal/orderbook/simulator.go:32`).
+
+### Behaviour regimes
+
+On top of the random actions, four regimes (`go-feed/internal/orderbook/regimes.go`) produce
+order-flow shapes. Each regime starts with a per-step probability
+(`go-feed/internal/orderbook/regimes.go:44-49,107-130`). A step is one runner step of one symbol,
+so BLITZ, stepping faster, sees regimes more often per second.
+
+At most one iceberg and one large order are active per symbol at a time
+(`go-feed/internal/orderbook/regimes.go:112-123`). A rate of `0` turns a regime off, and
+`FEED_REGIMES=off` turns all four off (`go-feed/internal/config/config.go:86-88`).
+
+| Regime | Default rate / step | ≈ per ordinary symbol | Wire signature |
+|--------|--------------------|---------------------|----------------|
+| Sweep | `0.002` | one per 50 s | One aggressor reaches 2, 3 or 4 levels; it aims for those with probability 65/25/10%. It takes every order on each level before the last, and part or all of the front order on the last level. The result is a run of `order_executed` on one side, at ≥ 2 prices, sharing one timestamp, with consecutive match numbers. It skips the side a running iceberg is on, stops short at a level holding a regime order, and it always leaves one more level standing behind the last, so a side is never emptied. If fewer than 2 levels qualify on either side, there is no sweep (`regimes.go:199-266`) |
+| Iceberg | `0.001` (start, while none is active) | at most one per 100 s | Two displayed slices of 200-500 shares join the touch, improving it by a tick when the spread allows. They are backed by a hidden reserve of about 4x the level's displayed size. While the level is the touch, an aggressor trades against it on about 60% of steps. Each slice executed away is reloaded with a new `add_order` at the same price in the same batch. It ends in one of three ways: it loses the touch, it reaches 200 steps (both pull the slices), or its reserve runs out, which leaves the last slices resting as ordinary orders (`regimes.go:282-430`) |
+| Fleeting | `0.004` | one per 25 s | A burst of 2-6 adds, each 1-3 ticks from the engine price on one side, and every one deleted (`order_delete`) within the same batch (`regimes.go:436-475`) |
+| Large order | `0.001` (start, while none is active) | at most one per 100 s | One order of 8 000-25 000 shares joins the touch and rests 30-150 steps. Then, with even odds, it is either pulled (`order_delete`) or traded away by aggressive chunks of 1 000-5 000 shares that take everything ahead of it. If that has not finished within 100 steps, the rest is pulled. Chunks reach only 3 levels deep. Ordinary flow can also fill it meanwhile (`regimes.go:478-560`) |
+
+The ≈-per-symbol column is the rate times 10 steps per second. For iceberg and large order it is
+an upper bound, because neither can start while one is already running
+(`regimes.go:112-123`). Regime state is not in the
+persisted snapshot. After a restart, the orders a regime placed rest on as ordinary orders.
+
+### BLITZ
+
+BLITZ (locate 28) is the stress symbol. Its runner sleeps for an interval chosen each step by a
+stress controller (`go-feed/internal/engine/stress.go:85-146`).
+
+**Intensity.** Each step the controller computes an intensity in [0, 1]
+(`go-feed/internal/engine/stress.go:86-105`). It is:
+
+- a slow sine wave,
+- plus a mean-reverting random walk,
+- forced to 1 with probability 0.001 per step.
+
+**Phase.** The phase changes only when the current phase's wall-clock duration has elapsed
+(`go-feed/internal/engine/stress.go:108-115,158-169`). The intensity at that moment picks the
+next phase:
+
+| Phase | Chosen when intensity | Lasts | Step interval (default) | Actions per step |
+|---|---|---|---|---|
+| calm | < 0.3 | 30-120 s | 10-50 ms | 1 (2 only at intensity 1.0) |
+| active | 0.3 - 0.7 | 10-60 s | 2-10 ms | 3-4 (5 only at intensity 1.0) |
+| burst | ≥ 0.7 | 5-30 s | 1 ms in practice | 5-9 (10 only at intensity 1.0) |
+
+Within a phase, higher intensity means a shorter interval and more actions
+(`go-feed/internal/engine/stress.go:118-139`). Both are truncated to integers. With the default
+1-2 ms burst bounds, any intensity above 0 truncates to 1 ms. The interval bounds are the `-stress-*` flags
+(`go-feed/internal/config/config.go:74-79`). The controller logs its phase every 5 s
+(`go-feed/cmd/feedsim/main.go:222-227`). For the `"Q"` marker it sends during bursts, see
+[Message types](#message-types).
+
+### Randomness and reproducibility
+
+All randomness comes from one PCG-XSH-RR generator (`go-feed/internal/engine/random.go:10-38`). It
+is shared by the price engine, every simulator and the BLITZ controller
+(`go-feed/cmd/feedsim/main.go:43,53,59,209`). `-seed`/`FEED_SEED` sets its starting state, and
+`0`, the default, seeds it from the current time (`go-feed/internal/engine/random.go:21-25`).
+
+**A seed does not make a run reproducible.**
+
+- **Draw order depends on scheduling.** Thirty goroutines draw from the one generator in whatever
+  order the scheduler runs them.
+- **The wall clock drives part of the simulation.** It sets BLITZ's phase changes
+  (`go-feed/internal/engine/stress.go:108-115`) and every message timestamp.
+- **A restart ignores the seed.** On restart the generator state saved in the last snapshot
+  replaces it (`go-feed/internal/persist/snapshot.go:230-235`).
+
+The seed fixes where the generator starts, not what the feed emits.
+
+---
+
+## REST API
+
+The routes below answer JSON. Their errors are `{"error": "<message>"}` with an HTTP status
+(`go-feed/internal/api/api.go:67-77`). Four responses are not JSON:
+
+- A CORS `OPTIONS` preflight gets an empty 204 (`go-feed/cmd/feedsim/main.go:262-264`).
+- An unknown path gets Go `ServeMux`'s plain-text 404.
+- A wrong method gets Go `ServeMux`'s plain-text 405.
+- A request to `/feed` without a WebSocket upgrade gets the upgrader's plain-text 400
+  (`go-feed/internal/session/handler.go:36-40`).
+
+| Endpoint | Returns |
+|----------|-------------|
+| `GET /api/symbols` | Array of `{locateCode, ticker, name, sector, price, bestBid, bestAsk, spread}`. `price` is the engine price; the others come from the book (`go-feed/internal/api/handlers.go:12-46`) |
+| `GET /api/symbols/{ticker}` | The same object for one symbol. Unknown ticker → 404 (`handlers.go:49-72`) |
+| `GET /api/book/{ticker}` | Aggregated depth, up to 10 levels per side: `{ticker, bids, asks, bestBid, bestAsk, midPrice, spread}`. Each level is `{price, orders, totalShares}` (`handlers.go:74-124`). Not tied to the stream; see [Book snapshot](#book-snapshot-extension-to-itch) |
+| `GET /api/trades/{ticker}` | Trades newest first: `{matchNumber, ticker, price, shares, aggressor, executedAt}` (`go-feed/internal/persist/queries.go:13-18`, `handlers.go:130-191`) |
+| `GET /api/candles/{ticker}` | OHLCV bars newest first: `{t, o, h, l, c, v, n}` (`queries.go:43-49`, `handlers.go:194-258`) |
+| `GET /api/stats` | `{uptime, clients, symbols, totalOrders, totalTrades, totalVolume, dbSizeBytes, dbTradesBytes, dbIndexBytes, dbPctOf2GB, dbBudgetBytes}` (`handlers.go:260-309`) |
+| `GET /api/history/meta` | `{retentionDays, archiveEnabled, archiveMinDay?, archiveMaxDay?}` (`go-feed/internal/archive/history.go:129-155`) |
+| `GET /health` | `{status:"ok", clients, symbols, dbSizeBytes, dbPctOf2GB}`. Always 200; the size fields are 0 if the size query fails (`handlers.go:331-357`) |
+
+Some fields need care:
+
+- **`executedAt` is insert time.** It is the time the trade writer inserted the row
+  (`go-feed/internal/persist/snapshot.go:254-261`), not the ITCH timestamp of the
+  `order_executed`.
+- **`aggressor` is the aggressor's side,** `B` or `S` (`go-feed/cmd/feedsim/main.go:279-310`).
+- **Stats count the live table only.** `totalTrades` and `totalVolume` do not include archived
+  trades (`queries.go:329`).
+
+### Query parameters
+
+| Param | Applies to | Default | Behaviour |
+|-------|---|---------|-------------|
+| `limit` | trades, candles | 100 | Above 1000 clamps to 1000. ≤ 0 means 100 (`queries.go:94-106`) |
+| `offset` | trades | 0 | Negative floors at 0 (`handlers.go:161,181`) |
+| `from`, `to` | trades, candles | none | RFC3339. Both ends are **inclusive** (`queries.go:153-154,237-238`) |
+| `interval` | candles | `1m` | `1m`, `5m`, `15m`, `1h`, `4h`, `1d`; anything else is 400 (`queries.go:113-125`, `handlers.go:201-207`) |
+| `before` | candles | none | RFC3339. Meant for the `X-Next-Cursor` value (see below) |
+| `fill` | candles | none | `zero` emits zero-volume bars for empty buckets. Empty or `none` skips gaps. Anything else is 400 (`go-feed/internal/api/api.go:158-170`) |
+
+A malformed `limit`, `offset`, `from`, `to` or `before` is a 400, not ignored
+(`go-feed/internal/api/api.go:143-185`). Exceptions:
+
+- **The trades endpoint never reads `interval`, `before` or `fill`,** so it ignores them.
+- **The candles endpoint ignores `offset`.**
+- **Any error while computing candles returns 400**, database errors included
+  (`handlers.go:245-247`).
+
+**The trades `{ticker}`** may be one symbol, a comma-separated list (`NEXO,VALT`), or `*`
+(`go-feed/internal/api/api.go:100-141`).
+
+- An unknown ticker in a list is a 404, and a list with no tickers is a 400.
+- Multi-symbol results are ordered newest first, with ticker as the tiebreak
+  (`queries.go:196`). Multi-symbol queries read **the live table only** (below).
+- Candles take exactly one ticker.
+
+**Candle pagination.** When a candle page is full (`limit` rows), the response carries
+`X-Next-Cursor`: the oldest bucket's start, in UTC RFC3339. Pass it back as `?before=<cursor>` for
+the next older page (`handlers.go:250-255`). Candles are computed per request; there is no rollup
+table.
+
+**How `before` filters depends on the store, and the two disagree** for a value that is not a
+bucket start:
+
+- **The live table filters trades.** It keeps trades strictly before `before`
+  (`queries.go:239`). So the bucket containing `before` comes back as a partial bar.
+- **The archive filters buckets.** It drops every bucket starting at or after `before`
+  (`go-feed/internal/archive/candles.go:105-107`).
+
+An `X-Next-Cursor` value is always a bucket start, so paging with it gets the same result from
+both stores.
+
+**Trade pagination.** Trades have no cursor. To walk back, pass `?to=<oldest executedAt seen>`.
+Because `to` is inclusive, each page repeats the boundary trade, so drop it by `matchNumber`.
+
+### History: live table and archive
+
+Trades older than the retention window are deleted from PostgreSQL
+(see [Storage budget](#storage-budget)). When `ARCHIVE_DIR` is set, an archiver first copies whole
+UTC days to disk (`go-feed/internal/archive/archiver.go:60-188`):
+
+- **It archives whole days** that ended more than `ARCHIVE_AFTER_HOURS` ago.
+- **Each day becomes one file**, `ARCHIVE_DIR/trades/YYYY/MM/DD.jsonl.gz`, of gzipped NDJSON. The
+  file is written to a temporary name and then renamed into place
+  (`go-feed/internal/archive/archiver.go:190-239`).
+- **The day is deleted from the live table** once its file is written.
+- **It runs** at startup and then every `ARCHIVE_INTERVAL_HOURS`
+  (`go-feed/internal/archive/archiver.go:41-58`).
+- **It rotates.** It deletes the oldest day-files while the archive exceeds `ARCHIVE_MAX_GB`
+  (`go-feed/internal/archive/archiver.go:281-319`).
+
+`ARCHIVE_DIR` is empty by default, and then nothing is archived
+(`go-feed/cmd/feedsim/main.go:122-126`).
+
+**Single-symbol `/api/trades/{ticker}` and `/api/candles/{ticker}` read both stores**
+(`go-feed/internal/archive/history.go`):
+
+- **Where the stores split.** The split is the start of the day after the archive's newest day.
+  The archive answers for everything before it and the live table for everything from it on
+  (`history.go:30-39`). The split is read from the archive's file tree on every request, not
+  computed from a clock or from `TRADE_RETENTION_DAYS`.
+- **The live table is read first.** The archive is read only if live did not fill the page.
+  Archived day-files are then streamed, so memory is bounded by `limit`, not by the time range
+  (`history.go:188-230`, `go-feed/internal/archive/reader.go`).
+- **Candles split on the same day boundary**, so every bar comes from exactly one store
+  (`history.go:56-125`). `interval`, `before`, `fill` and the 1000 clamp apply across both stores.
+- **Trade `offset + limit` is capped at 1000 once the archive is in play.** On the merged path
+  the server gathers at most 1000 trades before applying `offset` (`history.go:171-176`). So
+  `offset ≥ 1000` returns `[]`, and `offset + limit > 1000` returns a short page. When nothing is
+  archived yet, the request goes straight to SQL and `offset` is unbounded
+  (`history.go:184-185`, `queries.go:156`).
+
+The archive is **not** consulted in three cases, and requests then read the live table only:
+
+- `ARCHIVE_DIR` is unset.
+- Nothing has been archived yet.
+- `TRADE_RETENTION_DAYS` is `0`, keep forever (`history.go:52-54`). The archiver still runs and
+  still deletes the days it archives, so with retention `0` and an archive directory set,
+  archived trades become unreachable through the API.
+
+**Multi-symbol and `*` trade queries are live-only.** `History` does not override
+`QueryTradesMulti` (`history.go:23-24`, `queries.go:190-198`), so archived days are silently
+absent from those results.
+
+`/api/history/meta` reports the retention setting and the oldest and newest archived days. The
+two day fields are omitted when nothing is archived (`history.go:129-155`).
+
+---
+
+## Persistence
+
+- **Trades.** Each `order_executed` becomes one trade record with its match number, price,
+  shares and aggressor side (`go-feed/cmd/feedsim/main.go:279-310`).
+  - Records go through a channel of capacity 4096 to 2 writer goroutines
+    (`go-feed/cmd/feedsim/main.go:99-103,312-322`).
+  - **If the channel is full, the trade is dropped** rather than block the runner
+    (`go-feed/cmd/feedsim/main.go:284-292`). The trade log can therefore miss fills that were on
+    the wire.
+  - A duplicate match number is ignored (`go-feed/internal/persist/snapshot.go:259`).
+- **State snapshot.** Every 30 s, one transaction saves:
+  - every symbol's current price,
+  - every resting order,
+  - the generator state,
+  - the order-id and match-number counters.
+
+  (`go-feed/internal/config/config.go:84`, `go-feed/internal/persist/snapshot.go:42-153`.) On
+  startup, a non-empty `symbols` table means "restore" (`snapshot.go:155-251`).
+  - **On shutdown, one more save is attempted** (`snapshot.go:47-57`). `main` does not wait for
+    it: it returns once the HTTP server stops and closes the pool
+    (`go-feed/cmd/feedsim/main.go:69,147-160`). So that save may not complete.
+  - **Anything after the last completed snapshot is lost** on a restart.
+- **Connection pool.** The pool is pgx's default; `store.go` sets no size
+  (`go-feed/internal/persist/store.go:18`). Use `pool_max_conns` in `DATABASE_URL` to change it.
+  The trade writers, snapshotter, retention loop, archiver and API share it.
+
+### Schema
+
+The schema is applied at startup by `store.Migrate` (`go-feed/cmd/feedsim/main.go:71`). There is
+no migration tool. The DDL is in `go-feed/internal/persist/schema.go`:
+
+- **`symbols`**: locate code, ticker, name, sector, base and current price, tick size,
+  volatility, stress flag.
+- **`orders`**: the resting orders as of the last snapshot. The snapshot replaces the whole table
+  each time.
+- **`trades`**: the trade log, keyed by `match_number`. Indexed on `(symbol_locate, executed_at)`.
+- **`sim_state`**: key/value rows: the generator state, the counters and the archiver's cursor
+  (`go-feed/internal/archive/archiver.go:256-277`).
+
+### Storage budget
+
+The live database is watched against a fixed **2 GiB** budget
+(`go-feed/internal/persist/size.go:14`). Retention is the only control: there is no size-aware
+eviction.
+
+- **Retention.** `TRADE_RETENTION_DAYS`, default `2`, deletes trades older than *now − N days*.
+  It runs at startup and then hourly (`go-feed/internal/persist/retention.go:12-40,109-121`).
+  `0` disables it.
+- **Size log.** Each hourly tick logs the database size and its percentage of the budget. From
+  the second tick on, while the database is growing, it also logs an estimated days-to-cap
+  (`retention.go:51-91`).
+- **High-water warning.** A one-shot `WARN` is logged on crossing **80%** of the budget. It
+  re-arms 5 points below (`retention.go:78-104`, `size.go:25`).
+- **`dbPctOf2GB`** in `/health` and `/api/stats` is the **whole database**
+  (`pg_database_size`) over 2 GiB, not just the trades table (`size.go:55-73`).
+
+**Retuning.** `SafeRetentionDays(bytesPerTrade, tradesPerSec, budgetBytes)` is
+`budget / (bytesPerTrade × tradesPerSec × 86400)` (`size.go:39-45`).
+
+1. Get your real bytes per trade from `/api/stats`: `(dbTradesBytes + dbIndexBytes)` over the row
+   count.
+2. Get your real trade rate by sampling `totalTrades` twice.
+3. Plug both into the formula, and set `TRADE_RETENTION_DAYS` to the result rounded down.
+
+The constants `BytesPerTradeEstimate` (150) and `TradesPerSecEstimate` (75) in `size.go:29-33`
+are not read by the running server. With those values, 2 days is about 1.81 GiB, roughly 90% of
+the budget. So the default of 2 does not follow from them; measure your own.
+
+**Retention can delete trades before they are archived.** Retention and the archiver run
+independently, and nothing makes the archiver go first. Trades that age past retention before the
+archiver reaches their day are deleted without being archived.
+
+- **When retention reaches a day.** Retention starts deleting day *D* at *D* + `TRADE_RETENTION_DAYS`,
+  hourly (`retention.go:109-113`).
+- **When the archiver reaches it.** The archiver takes day *D* only once *D*'s end is
+  `ARCHIVE_AFTER_HOURS` old (`go-feed/internal/archive/archiver.go:71,82`). Because it runs every
+  `ARCHIVE_INTERVAL_HOURS`, that can be up to that interval later still.
+- **The condition for nothing to be lost:**
+  `TRADE_RETENTION_DAYS × 24 ≥ 24 + ARCHIVE_AFTER_HOURS + ARCHIVE_INTERVAL_HOURS`.
+- **The defaults do not meet it:** 48 < 24 + 24 + 6. So with archiving on at the defaults, as in
+  `docker-compose.yml`, the earliest hours of each day can be pruned before that day is archived.
+
+---
+
+## Running it
+
+PostgreSQL is required. The server exits if it cannot connect
+(`go-feed/cmd/feedsim/main.go:65-68`). It creates its tables; it does not create the database.
+
+### Local build
+
+`go.mod` declares `go 1.23` with `toolchain go1.24.2`.
+
+```bash
+cd go-feed
+createdb feedsim                       # or point DATABASE_URL at an existing database
+go build -o feedsim ./cmd/feedsim
+./feedsim                              # ws://localhost:8100/feed
+```
+
+### Docker Compose (the hosted shape)
 
 ```bash
 cd go-feed
 docker compose up -d
 ```
 
-Starts PostgreSQL + feed simulator. Creates the database and tables on first run. Server listens on port 8100.
+This is the configuration for the public host, not a local dev setup
+(`go-feed/docker-compose.yml`). It starts three containers:
 
-### Local Build (no Docker)
+- **PostgreSQL 16.** The image creates the `feedsim` database.
+- **feedsim**, with archiving on (`ARCHIVE_DIR=/data/archive`) and `GOMEMLIMIT=450MiB`. Port 8100
+  is only `expose`d inside the compose network, not published to the host.
+- **Caddy** on host ports 80 and 443, terminating TLS for `feed-sim.v3m.xyz`
+  (`go-feed/Caddyfile`).
 
-Requires Go 1.22+ and PostgreSQL 14+.
-
-```bash
-createdb feedsim
-go build -o feedsim ./cmd/feedsim
-./feedsim
-```
+To reach feedsim locally through compose, publish port 8100 yourself.
 
 ### Configuration
 
-| Flag | Env Var | Default | Description |
+Configuration is flags and environment variables only (`go-feed/internal/config/config.go:50-91`).
+No config file is read. An environment value that does not parse is silently replaced by the
+default (`config.go:100-140`). `FEED_REGIMES` also accepts `on` and `off`; the `-regimes` flag does
+not (`config.go:127-140`).
+
+| Flag | Env var | Default | Description |
 |------|---------|---------|-------------|
 | `-port` | `FEED_PORT` | `8100` | HTTP/WebSocket listen port |
 | `-host` | `FEED_HOST` | `0.0.0.0` | Listen address |
-| `-database-url` | `DATABASE_URL` | `postgres://postgres:postgres@localhost:5432/feedsim?sslmode=disable` | PostgreSQL connection URL |
-| `-seed` | `FEED_SEED` | `0` (random) | PRNG seed for reproducibility |
-| `-send-buffer` | `SEND_BUFFER` | `4096` | Per-client WebSocket send buffer size |
-| `-regimes` | `FEED_REGIMES` | `true` | Behaviour regimes on/off (`false`/`off` disables all four, whatever the rates) |
-| `-regime-sweep-rate` | `REGIME_SWEEP_RATE` | `0.002` | Per-step probability of a multi-level sweep (`0` = off) |
+| `-database-url` | `DATABASE_URL` | `postgres://postgres:postgres@localhost:5432/feedsim?sslmode=disable` | PostgreSQL URL |
+| `-seed` | `FEED_SEED` | `0` (time-seeded) | Generator starting state. Does not make runs reproducible; see [Randomness](#randomness-and-reproducibility) |
+| `-send-buffer` | `SEND_BUFFER` | `4096` | Per-client send buffer, in frames |
+| `-regimes` | `FEED_REGIMES` | `true` | `false` (or env `off`) turns all four regimes off, whatever the rates |
+| `-regime-sweep-rate` | `REGIME_SWEEP_RATE` | `0.002` | Per-step probability of a sweep (`0` = off) |
 | `-regime-iceberg-rate` | `REGIME_ICEBERG_RATE` | `0.001` | Per-step probability of starting an iceberg (`0` = off) |
-| `-regime-fleeting-rate` | `REGIME_FLEETING_RATE` | `0.004` | Per-step probability of a fleeting add/cancel burst (`0` = off) |
-| `-regime-large-rate` | `REGIME_LARGE_RATE` | `0.001` | Per-step probability of placing a large resting order (`0` = off) |
-| `-trade-retention` | `TRADE_RETENTION_DAYS` | `2` | Live trade-log retention in days, tuned to the 2 GiB budget (`0` = keep forever) |
-| `-archive-dir` | `ARCHIVE_DIR` | `""` | Directory for cold trade archives (empty = archiving disabled) |
-| `-archive-after` | `ARCHIVE_AFTER_HOURS` | `24` | Archive trades older than this many hours |
+| `-regime-fleeting-rate` | `REGIME_FLEETING_RATE` | `0.004` | Per-step probability of a fleeting burst (`0` = off) |
+| `-regime-large-rate` | `REGIME_LARGE_RATE` | `0.001` | Per-step probability of a large order (`0` = off) |
+| `-trade-retention` | `TRADE_RETENTION_DAYS` | `2` | Live trade retention in days (`0` = keep forever) |
+| `-archive-dir` | `ARCHIVE_DIR` | `""` | Archive directory (empty = archiving off) |
+| `-archive-after` | `ARCHIVE_AFTER_HOURS` | `24` | Archive whole UTC days that ended at least this many hours ago |
+| `-archive-interval` | `ARCHIVE_INTERVAL_HOURS` | `6` | Hours between archive runs |
+| `-archive-max-gb` | `ARCHIVE_MAX_GB` | `4` | Archive size above which the oldest day-files are deleted |
+| `-stress-calm-min` / `-stress-calm-max` | none | `10` / `50` | BLITZ calm-phase interval bounds, ms |
+| `-stress-active-min` / `-stress-active-max` | none | `2` / `10` | BLITZ active-phase interval bounds, ms |
+| `-stress-burst-min` / `-stress-burst-max` | none | `1` / `2` | BLITZ burst-phase interval bounds, ms |
 
-#### Storage budget
+Two intervals are fixed in code rather than configurable: the 100 ms ordinary-symbol tick and the
+30 s snapshot (`config.go:83-84`).
 
-The live `trades` table is tuned against a hard **2 GiB** PostgreSQL budget. `TRADE_RETENTION_DAYS`
-bounds how much trade history stays hot; older trades are pruned (and, when `ARCHIVE_DIR` is set,
-rolled to cold gzipped NDJSON first). Watch usage against the budget via:
+### Decoder tool
 
-- `GET /health` — `dbSizeBytes`, `dbPctOf2GB`.
-- `GET /api/stats` — `dbSizeBytes`, `dbTradesBytes`, `dbIndexBytes`, `dbPctOf2GB`, `dbBudgetBytes`.
-- The retention loop logs DB size, percent of budget, and an estimated days-to-cap from recent growth each tick, and emits a one-shot **WARN** when usage crosses the 80% high-water mark (1.6 GiB).
+`cmd/decoder` connects to a feed, subscribes, and prints decoded messages
+(`go-feed/cmd/decoder/main.go`).
 
-**Retention math.** The default of **2 days** is derived from measurements of the default 30-symbol
-simulation:
-
+```bash
+cd go-feed
+go build -o decoder ./cmd/decoder
+./decoder                          # all symbols, binary
+./decoder -symbols BLITZ,NEXO -json
+./decoder -stats 5                 # msg/sec every 5 s
+./decoder -hex                     # raw hex alongside
 ```
-bytes/trade (heap + 2 indexes) ≈ 135 B    (measured ~133; const uses 150 with margin)
-trade rate (steady state)      ≈ 63 /s     (measured; const uses 75 with margin)
-=> ~0.68 GiB/day  ->  2 days ≈ 1.35 GiB ≈ 64% of the 2 GiB budget (under the 1.6 GiB headroom)
-```
 
-`SafeRetentionDays(bytesPerTrade, tradesPerSec, budgetBytes)` (in `internal/persist`) is the
-formula; the measured figures fit a ~2.4-day window in the headroom, so 2 days leaves margin.
-Tuned **time-based retention only** — there is no size-aware eviction.
+| Flag | Default | Description |
+|------|---------|-------------|
+| `-url` | `ws://localhost:8100/feed` | WebSocket endpoint |
+| `-symbols` | `*` | Comma-separated tickers or `*` |
+| `-json` | `false` | Request JSON instead of binary |
+| `-stats` | `0` | Print msg/sec every N seconds (0 = off) |
+| `-hex` | `false` | Print raw hex alongside decoded output |
 
-**To retune:** read `dbTradesBytes`/`dbIndexBytes` and the trade count from `/api/stats` to get your
-real bytes/trade and rate, plug them into the formula, and set `TRADE_RETENTION_DAYS` to the
-result rounded **down**. Keep `TRADE_RETENTION_DAYS` greater than `ARCHIVE_AFTER_HOURS` (24h) so the
-archiver rolls old trades to cold storage before retention deletes them. If `/health` trends toward
-the 80% WARN, lower retention (and, if needed, `ARCHIVE_AFTER_HOURS`).
-
-Stress timing flags: `-stress-calm-min`, `-stress-calm-max`, `-stress-active-min`, `-stress-active-max`, `-stress-burst-min`, `-stress-burst-max` (all in milliseconds).
+(`go-feed/cmd/decoder/main.go:30-34`)
 
 ---
 
-## Developer Guide
+## Developer guide
 
-### Project Structure
-
-```
-cmd/
-  feedsim/main.go          Entry point — wires up all components, runs symbol loops
-  decoder/main.go          CLI tool for inspecting the WebSocket feed
-internal/
-  api/
-    api.go                 REST API server, routing, JSON helpers
-    handlers.go            6 endpoint handlers (symbols, book, trades, candles, stats)
-  config/config.go         Flag/env configuration loading
-  engine/
-    market.go              GBM price engine with sector-correlated returns
-    random.go              PCG-XSH-RR PRNG, thread-safe, with Box-Muller gaussian
-    stress.go              BLITZ phase controller (sine wave + random walk)
-  itch/
-    messages.go            ITCH 5.0 message types and constants
-    binary.go              Binary encoder (ITCH 5.0 wire format)
-    json.go                JSON encoder (human-readable mirror)
-  orderbook/
-    order.go               Order struct, global atomic ID/match counters
-    book.go                Price-time priority book with Depth() snapshot
-    simulator.go           Action-weighted order book activity generator
-  persist/
-    store.go               PostgreSQL connection pool wrapper
-    schema.go              DDL migration (symbols, orders, trades, sim_state)
-    snapshot.go            Periodic state snapshotter + SaveTrade
-    queries.go             Trade/candle/stats query functions
-  session/
-    client.go              WebSocket client with subscription tracking
-    manager.go             Client registry, fan-out broadcaster
-    handler.go             WebSocket upgrade, control message handling
-```
-
-### Architecture
+### Layout
 
 ```
-                     ┌─────────────┐
-                     │  MarketEngine│  GBM price ticks with
-                     │  (engine/)   │  sector-correlated shocks
-                     └──────┬──────┘
-                            │ price
-               ┌────────────┼────────────┐
-               ▼            ▼            ▼
-         symbolRunner  symbolRunner  stressRunner
-         (100ms tick)  (100ms tick)  (1-50ms tick)
-               │            │            │
-               ▼            ▼            ▼
-          ┌─────────┐ ┌─────────┐ ┌─────────┐
-          │Simulator │ │Simulator │ │Simulator │  Weighted action
-          │(orderbook)│ │(orderbook)│ │(orderbook)│  selection per tick
-          └────┬─────┘ └────┬─────┘ └────┬─────┘
-               │ msgs       │ msgs       │ msgs
-               │            │            │
-               ├──── tradeCh (buffered 4096) ────► 2 tradeWriter goroutines ──► PostgreSQL
-               │            │            │
-               ▼            ▼            ▼
-          ┌──────────────────────────────────┐
-          │          session.Manager          │  Fan-out to subscribed
-          │  (encode once per format, then   │  WebSocket clients
-          │   send to each matching client)  │
-          └──────────────────────────────────┘
-               │            │            │
-          ws client    ws client    ws client
-
-          ┌──────────────────────────────────┐
-          │           REST API               │  /api/symbols, /api/book,
-          │  (reads in-memory state + DB)    │  /api/trades, /api/candles,
-          └──────────────────────────────────┘  /api/stats
+go-feed/
+  cmd/feedsim/main.go        Wires everything; symbol and BLITZ runners; trade writers; CORS
+  cmd/decoder/main.go        Feed-inspection CLI
+  internal/
+    api/        api.go (routes, helpers), handlers.go (8 handlers)
+    archive/    archiver.go (day-files), catalog.go (file tree), reader.go (streaming reads),
+                candles.go (bucketing archived trades), history.go (live + archive reader)
+    config/     config.go (flags + env)
+    engine/     market.go (price step), random.go (PCG-XSH-RR), stress.go (BLITZ controller)
+    itch/       messages.go, binary.go, json.go (encoders), clock.go (timestamps + session date)
+    orderbook/  book.go (price-time book), simulator.go (book actions), regimes.go, order.go
+    persist/    store.go, schema.go, snapshot.go (state + trade insert), queries.go,
+                retention.go, size.go
+    session/    handler.go (upgrade + control), manager.go (fan-out, stamping, book requests),
+                client.go (per-connection state)
+    symbol/     symbol.go (the 30 symbols)
 ```
 
-### Price Model
+### Build and test
 
-Prices follow geometric Brownian motion (GBM):
-
+```bash
+cd go-feed
+go build ./... && go vet ./... && go test ./...
 ```
-S(t+1) = S(t) * exp(drift + vol * Z)
-```
 
-- `drift = 0` (no long-term trend)
-- `vol = 0.02 / sqrt(86400) * symbol_multiplier` (2% annualized daily vol, scaled per tick)
-- `Z = 0.6 * sector_shock + 0.4 * idiosyncratic_shock` (both standard normal)
+The database-backed tests skip unless `TEST_DATABASE_URL` is set, and need `-p 1` when it is.
+See `CLAUDE.md` for this and for the test that is known to fail.
 
-Sector shocks are generated once per tick cycle and shared across all symbols in the same sector, producing realistic cross-symbol correlation.
+### Adding a symbol
 
-### Order Book Simulation
-
-Each tick, the simulator performs 1-10 weighted random actions on the book:
-
-| Action | Weight | Description |
-|--------|--------|-------------|
-| Add | 30% | New limit order 1-10 ticks from mid |
-| Cancel | 20% | Cancel a random existing order: 35% of multi-lot orders are partially cancelled (`order_cancel`), the rest removed (`order_delete`) |
-| Replace | 15% | Modify price/size of a random order |
-| Trade | 15% | Aggressive cross of the spread |
-| Replenish | 20% | Add liquidity 1-5 ticks from mid |
-
-The book maintains 10 price levels per side with price-time priority. Orders are optionally attributed to 8 market maker MPIDs (GSCO, MSCO, JPMS, etc.).
-
-### Behaviour Regimes
-
-On top of the random actions above, four seeded regimes (`internal/orderbook/regimes.go`) produce the order-flow shapes a flow analyser looks for. Each is gated by a per-step probability; a step is one tick of a symbol (every 100 ms for the 29 normal symbols, 1-50 ms for BLITZ, so BLITZ sees them proportionally more often). Rates of `0`, or `FEED_REGIMES=off`, switch them off.
-
-| Regime | Default rate / step | ≈ per normal symbol | Wire signature |
-|--------|--------------------|---------------------|----------------|
-| Sweep | `0.002` | one per 50 s | One aggressive order takes the whole best level and continues into 1-3 more: a run of `order_executed` against one side spanning ≥ 2 prices, sharing one timestamp, with consecutive match numbers. The last level reached is only partly taken, so a side is never emptied, and a level holding an iceberg or large order is never swept. |
-| Iceberg | `0.001` | one per 100 s | Two displayed slices of 200-500 shares join the touch (improving it by a tick when the spread allows) backed by a hidden reserve of 4x the level's displayed size. While the level is the touch an aggressor trades against it on ~60% of steps; each slice executed away is reloaded by a new `add_order` at the same price microseconds later (≪ 5 ms), so the level absorbs several times its opening size while it holds. Retired (slices pulled) if it loses the touch or after 200 steps. |
-| Fleeting | `0.004` | one per 25 s | A burst of 2-6 adds 1-3 ticks from mid on one side, every one deleted (`order_delete`) within the same batch, i.e. microseconds after it was added (≪ 50 ms). |
-| Large order | `0.001` | one per 100 s | One order of 8 000-25 000 shares (≥ 10x the 100-1 000 share ordinary add) joins the touch and rests 30-150 steps. Then half are pulled (`order_delete`) and half are traded away by aggressive chunks of 1 000-5 000 shares that take everything ahead of it (pulled instead if that has not finished within 100 steps). Ordinary flow can also fill it meanwhile. |
-
-Random cancels and replaces leave regime orders alone; executions may still reach them. Regime state is not part of the persisted snapshot: after a restart, the orders a regime placed rest on as ordinary orders.
-
-### Trade Persistence
-
-One trade record per fill — per `order_executed` produced by `Simulator.Step()`, with the aggressor side and price the simulator attaches internally — is sent through a bounded channel (`chan tradeRecord`, capacity 4096) to 2 writer goroutines. This caps the number of concurrent database connections used for trade inserts at 2 (out of 10 in the pool), preventing goroutine pileup during BLITZ burst phases.
-
-If the channel buffer fills (sustained burst exceeding write throughput), trades are silently dropped rather than blocking the ticker loop. This is a deliberate trade-off — the simulator prioritizes real-time feed latency over trade log completeness.
-
-Separately, a `Snapshotter` runs on a 30-second interval and persists the full simulator state (symbol prices, all orders, PRNG state, counters) in a single transaction for crash recovery.
-
-### Database Schema
-
-Four tables, auto-created on startup:
-
-- **`symbols`** — locate code, ticker, name, sector, base/current price, tick size, volatility
-- **`orders`** — full order book snapshot (replaced entirely each snapshot cycle)
-- **`trades`** — append-only trade log with `match_number` as primary key
-- **`sim_state`** — key-value store for PRNG state and counters
-
-Indexed: `trades(symbol_locate, executed_at)`, `orders(symbol_locate)`.
-
-### PRNG
-
-The simulator uses PCG-XSH-RR (not `math/rand`) for deterministic reproducibility. Pass `-seed N` to get identical price paths and order book activity across runs. State is persisted to PostgreSQL and restored on restart.
-
-### Adding a Symbol
-
-Add an entry to the `AllSymbols()` slice in `internal/symbol/symbol.go`:
+Add an entry to `AllSymbols()` in `go-feed/internal/symbol/symbol.go:30-78`. The fields, in order,
+are locate code, ticker, name, sector, base price, tick size, volatility multiplier and is-stress:
 
 ```go
 {31, "TICK", "My New Symbol Inc", SectorTech, 100.00, 0.01, 1.0, false},
 ```
 
-The locate code must be unique. The symbol will automatically get its own book, runner goroutine, persistence, and API visibility on next restart.
+On the next start it gets a book, a runner, persistence and API visibility
+(`go-feed/cmd/feedsim/main.go:49-112`). Against a database that already holds a snapshot, startup
+restores instead of seeding, so the new symbol starts with an **empty** book
+(`go-feed/cmd/feedsim/main.go:85-91`). `go-feed/internal/symbol/symbol_test.go` asserts exactly
+30 symbols with locate codes 1-30, so update it too.
 
-### Adding an API Endpoint
+### Adding an API endpoint
 
-1. Add a handler method to `internal/api/handlers.go`
-2. Register the route in `Server.Register()` in `internal/api/api.go`
-3. Use `writeJSON`/`writeError`/`resolveTicker` helpers for consistent responses
-
-### Building
-
-```bash
-cd go-feed
-go build -o feedsim ./cmd/feedsim
-go build -o decoder ./cmd/decoder
-```
-
-### Dependencies
-
-| Module | Purpose |
-|--------|---------|
-| `github.com/gorilla/websocket` | WebSocket server and client |
-| `github.com/jackc/pgx/v5` | PostgreSQL driver with connection pooling (pgxpool) |
+1. Write the handler in `go-feed/internal/api/handlers.go`.
+2. Register it in `Server.Register` (`go-feed/internal/api/api.go:56-65`).
+3. Use the helpers in `api.go`: `writeJSON`, `writeError`, `badRequest`, `resolveTicker`,
+   `parseIntParam`, `parseTimeParam`.
