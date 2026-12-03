@@ -39,8 +39,10 @@ func (h *History) split() (time.Time, bool, error) {
 }
 
 // NewHistory wraps a live persist.TradeReader with archive fallthrough. A nil or
-// disabled archive, or retentionDays <= 0 (keep-forever), makes QueryTrades a
-// pass-through to the live reader.
+// disabled archive makes QueryTrades and QueryCandles pass-throughs to the live
+// reader. retentionDays is reported by HistoryMeta only: it never decides
+// whether the archive is read, because the archiver moves days out of the live
+// table under every retention setting, keep-forever (0) included (ENC-1934).
 func NewHistory(live persist.TradeReader, archive *Reader, retentionDays int) *History {
 	return &History{
 		TradeReader:   live,
@@ -49,8 +51,10 @@ func NewHistory(live persist.TradeReader, archive *Reader, retentionDays int) *H
 	}
 }
 
+// archiveActive reports whether an archive directory is configured. Whether
+// anything has been archived yet is the split's question, not this one's.
 func (h *History) archiveActive() bool {
-	return h.archive != nil && h.archive.Enabled() && h.retentionDays > 0
+	return h.archive != nil && h.archive.Enabled()
 }
 
 // QueryCandles returns OHLCV bars for one symbol newest-first, spanning the

@@ -5,24 +5,35 @@ import (
 	"fmt"
 	"log"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
 )
+
+// ArchiveCursorKey is the sim_state key under which the archiver records the
+// start of the first day it has NOT yet archived. Every trade before it is in a
+// committed day-file.
+const ArchiveCursorKey = "archive_cursor"
 
 // RunRetention periodically deletes trades older than the retention period.
 // Blocks until ctx is cancelled. Pass retentionDays <= 0 to disable.
-func RunRetention(ctx context.Context, store *Store, retentionDays int) {
+//
+// archiving says whether the archiver is running. When it is, retention never
+// deletes a trade the archiver has not yet saved: the cutoff is held at the
+// archiver's cursor, and nothing is deleted until a cursor exists (ENC-1934).
+func RunRetention(ctx context.Context, store *Store, retentionDays int, archiving bool) {
 	if retentionDays <= 0 {
 		log.Println("trade retention disabled (keep forever)")
 		return
 	}
 
 	interval := 1 * time.Hour
-	log.Printf("trade retention: pruning trades older than %d days every %v (storage budget %d GiB)",
-		retentionDays, interval, SizeBudgetBytes>>30)
+	log.Printf("trade retention: pruning trades older than %d days every %v (storage budget %d GiB, held at the archive cursor: %v)",
+		retentionDays, interval, SizeBudgetBytes>>30, archiving)
 
 	mon := &sizeMonitor{}
 
 	// Run once immediately on startup, then on the ticker.
-	prune(ctx, store, retentionDays)
+	prune(ctx, store, retentionDays, archiving)
 	mon.report(ctx, store)
 
 	ticker := time.NewTicker(interval)
@@ -33,7 +44,7 @@ func RunRetention(ctx context.Context, store *Store, retentionDays int) {
 		case <-ctx.Done():
 			return
 		case now := <-ticker.C:
-			prune(ctx, store, retentionDays)
+			prune(ctx, store, retentionDays, archiving)
 			mon.reportAt(ctx, store, now)
 		}
 	}
@@ -106,17 +117,33 @@ func (m *sizeMonitor) updateHighWater(pct float64) (warn, cleared bool) {
 
 func mib(b int64) float64 { return float64(b) / (1 << 20) }
 
-func prune(ctx context.Context, store *Store, retentionDays int) {
+func prune(ctx context.Context, store *Store, retentionDays int, archiving bool) {
 	cutoff := time.Now().AddDate(0, 0, -retentionDays)
-
-	result, err := store.pool.Exec(ctx,
-		`DELETE FROM trades WHERE executed_at < $1`, cutoff)
+	n, err := PruneBefore(ctx, store.pool, cutoff, archiving)
 	if err != nil {
 		log.Printf("trade retention prune error: %v", err)
 		return
 	}
-
-	if result.RowsAffected() > 0 {
-		log.Printf("trade retention: pruned %d trades older than %s", result.RowsAffected(), cutoff.Format(time.DateOnly))
+	if n > 0 {
+		log.Printf("trade retention: pruned %d trades older than %s", n, cutoff.Format(time.DateOnly))
 	}
+}
+
+// PruneBefore deletes trades executed before cutoff and returns how many went.
+// With archiving on, the delete is additionally bounded by the archiver's
+// cursor in the same statement: a trade leaves the live table only once its day
+// is in a committed day-file. With no cursor yet (nothing archived), the
+// subquery is NULL and nothing is deleted.
+func PruneBefore(ctx context.Context, pool *pgxpool.Pool, cutoff time.Time, archiving bool) (int64, error) {
+	sql := `DELETE FROM trades WHERE executed_at < $1`
+	args := []any{cutoff}
+	if archiving {
+		sql += ` AND executed_at < (SELECT value_time FROM sim_state WHERE key = $2)`
+		args = append(args, ArchiveCursorKey)
+	}
+	result, err := pool.Exec(ctx, sql, args...)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
