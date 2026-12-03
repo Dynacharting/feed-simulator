@@ -99,6 +99,24 @@ func handleControl(c *Client, mgr *Manager, ctrl *controlMessage) {
 			log.Printf("client %d unsubscribed from %v", c.ID, ctrl.Symbols)
 		}
 
+	case "book":
+		// On demand only: every resting order for each requested symbol the
+		// client is subscribed to ("*" = all of them), stamped at its point in
+		// the client's stream. Live messages continue after it.
+		locates, all := mgr.ResolveTickers(ctrl.Symbols)
+		if all {
+			locates = locates[:0]
+			for _, s := range mgr.Symbols() {
+				if c.IsSubscribed(s.LocateCode) {
+					locates = append(locates, s.LocateCode)
+				}
+			}
+		}
+		if skipped := mgr.RequestBook(c, locates); len(skipped) > 0 {
+			log.Printf("client %d book request skipped unsubscribed %v", c.ID, skipped)
+		}
+		log.Printf("client %d requested book for %v", c.ID, ctrl.Symbols)
+
 	case "format":
 		switch ctrl.Format {
 		case "binary":

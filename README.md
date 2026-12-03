@@ -54,6 +54,8 @@ ws.on("message", (data) => console.log(JSON.parse(data)));
 {"action": "subscribe", "symbols": ["*"]}               // subscribe to all 30
 {"action": "unsubscribe", "symbols": ["NEXO"]}          // unsubscribe
 {"action": "format", "format": "binary"}                 // switch to binary ITCH 5.0
+{"action": "book", "symbols": ["NEXO"]}                  // every resting order, now (see Book snapshot)
+{"action": "book", "symbols": ["*"]}                     // ... for every symbol you are subscribed to
 ```
 
 ### Binary ITCH 5.0
@@ -140,6 +142,41 @@ standard ITCH does not have:
 - Binary clients receive the same message as the plain 12-byte ITCH system event `O`, without the
   date.
 - Like every frame, it is dropped if the client's send buffer is full.
+
+#### Book snapshot (extension to ITCH)
+
+`/api/book/{ticker}` is aggregated depth (L2) and is not tied to any point in the stream, so a client
+that joins mid-session cannot build an order-by-order (L3) book from it: later executions, cancels
+and replaces name orders it never saw. Instead, ask the feed itself:
+
+```json
+{"action":"book","symbols":["NEXO"]}
+```
+
+and the feed answers, on the same connection and in your format, with one `book_snapshot` per
+requested symbol you are subscribed to:
+
+```json
+{"type":"book_snapshot","timestamp":34200000000123,"stockLocate":1,"stock":"NEXO",
+ "orders":[{"orderRef":11,"side":"B","shares":300,"price":"125.5000"},
+           {"orderRef":12,"side":"S","shares":100,"price":"125.5100"}]}
+```
+
+- `orders` is every order resting on the book: bids best price first, then asks best price first,
+  each price level in time priority (oldest first). An empty book is `[]`.
+- **It is stamped at its point in your stream.** It is the book after every message for that symbol
+  that reached you before it, and before every one after it; `timestamp` comes from the same clock
+  as every other message, so it sits strictly between them. To rebuild: replace your book for
+  `stockLocate` with `orders`, discard that symbol's earlier messages, and apply everything after.
+- **On demand only.** Subscribing does not send one. `"*"` means every symbol you are subscribed
+  to; a symbol you are not subscribed to is skipped (its live messages would never reach you).
+- Unlike other frames it is never dropped: if your send buffer cannot take it, the server closes
+  the connection with code 1013 and a reason, rather than leave you applying live messages to
+  orders you were never sent. Live messages *after* it are still ordinary frames and are dropped
+  when your buffer is full, which leaves a rebuilt book wrong; request the book again to recover.
+- Binary: type `G` (unused by ITCH 5.0). `Type(1) StockLocate(2) TrackingNum(2) Timestamp(6)
+  Stock(8) OrderCount(2)`, then per order `OrderRef(8) Side(1) Shares(4) Price(4)`. The `decoder`
+  tool prints it.
 
 
 ### REST API Reference
