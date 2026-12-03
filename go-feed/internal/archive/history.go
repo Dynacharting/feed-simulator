@@ -13,17 +13,29 @@ import (
 // PgTradeReader; older trades come from the archive Reader. Callers use the
 // persist.TradeReader interface and never need to know where a trade lives.
 //
-// Boundary: the split is the retention cutoff, now - retentionDays — the same
-// cutoff the retention pruner uses. Trades at/after the cutoff are served from
-// live; trades before it from the archive. Because retention is tuned to exceed
-// the archive-after age (ENC-658), everything older than the cutoff has already
-// been rolled to the archive, so the split has no gap and no double-counting.
+// Boundary: the split is the start of the day after the archive's newest day,
+// for trades and candles alike. The archiver moves whole UTC days out of the
+// live table (write the day-file, then delete that day), so the archive owns
+// every day up to and including its newest one and live owns everything after.
+// The split is read from the archive itself, never from a clock: a
+// clock-derived split (now - retentionDays) left the trades between it and the
+// archive's newest day in neither half (ENC-1922).
 type History struct {
 	persist.TradeReader // live reader; supplies the non-trade queries and the live QueryTrades
 
 	archive       *Reader
 	retentionDays int
-	now           func() time.Time
+}
+
+// split returns the instant at which live takes over from the archive: the
+// start of the day after the newest archived day. ok is false when nothing has
+// been archived yet, in which case every trade is still live.
+func (h *History) split() (time.Time, bool, error) {
+	_, archiveMax, ok, err := h.archive.Bounds()
+	if err != nil || !ok {
+		return time.Time{}, false, err
+	}
+	return archiveMax.AddDate(0, 0, 1), true, nil
 }
 
 // NewHistory wraps a live persist.TradeReader with archive fallthrough. A nil or
@@ -34,7 +46,6 @@ func NewHistory(live persist.TradeReader, archive *Reader, retentionDays int) *H
 		TradeReader:   live,
 		archive:       archive,
 		retentionDays: retentionDays,
-		now:           time.Now,
 	}
 }
 
@@ -59,15 +70,14 @@ func (h *History) QueryCandles(ctx context.Context, f persist.CandleFilter) ([]p
 	}
 	limit := persist.ClampLimit(f.Limit)
 
-	_, archiveMax, hasArchive, err := h.archive.Bounds()
+	// Start of the day after the newest archived day: live owns bars at/after it.
+	split, hasArchive, err := h.split()
 	if err != nil {
 		return nil, err
 	}
 	if !hasArchive {
 		return h.TradeReader.QueryCandles(ctx, f) // archiving enabled but nothing archived yet
 	}
-	// Start of the day after the newest archived day: live owns bars at/after it.
-	split := archiveMax.AddDate(0, 0, 1)
 
 	var merged []persist.Candle
 
@@ -145,8 +155,9 @@ func (h *History) HistoryMeta(ctx context.Context) (Meta, error) {
 }
 
 // QueryTrades returns trades for one symbol newest-first, spanning the live/cold
-// boundary as needed. Limit/offset apply to the merged sequence. When the page
-// is satisfied entirely from live, the archive is not touched.
+// boundary as needed. Limit/offset apply to the merged sequence. The split is
+// found from the archive catalog (a directory walk, no file decoded); archived
+// day-files are read only when live does not fill the page.
 func (h *History) QueryTrades(ctx context.Context, f persist.TradeFilter) ([]persist.Trade, error) {
 	if !h.archiveActive() {
 		return h.TradeReader.QueryTrades(ctx, f)
@@ -164,14 +175,22 @@ func (h *History) QueryTrades(ctx context.Context, f persist.TradeFilter) ([]per
 		need = persist.MaxLimit
 	}
 
-	cutoff := h.now().AddDate(0, 0, -h.retentionDays)
+	// Same split as QueryCandles: live owns trades at/after the start of the day
+	// after the newest archived day, the archive owns everything before it.
+	splitAt, hasArchive, err := h.split()
+	if err != nil {
+		return nil, err
+	}
+	if !hasArchive {
+		return h.TradeReader.QueryTrades(ctx, f) // archiving enabled but nothing archived yet
+	}
 
 	var combined []persist.Trade
 
-	// Live portion: range reaches live when To is unbounded or at/after cutoff.
-	if f.To == nil || !f.To.Before(cutoff) {
-		liveFrom := cutoff
-		if f.From != nil && f.From.After(cutoff) {
+	// Live portion: range reaches live when To is unbounded or at/after the split.
+	if f.To == nil || !f.To.Before(splitAt) {
+		liveFrom := splitAt
+		if f.From != nil && f.From.After(splitAt) {
 			liveFrom = *f.From
 		}
 		live, err := h.TradeReader.QueryTrades(ctx, persist.TradeFilter{
@@ -188,9 +207,9 @@ func (h *History) QueryTrades(ctx context.Context, f persist.TradeFilter) ([]per
 	}
 
 	// Archive portion: only if live didn't already fill the page and the range
-	// reaches before the cutoff.
-	if len(combined) < need && (f.From == nil || f.From.Before(cutoff)) {
-		archiveTo := cutoff.Add(-time.Nanosecond) // strictly before the cutoff
+	// reaches before the split.
+	if len(combined) < need && (f.From == nil || f.From.Before(splitAt)) {
+		archiveTo := splitAt.Add(-time.Nanosecond) // strictly before the split
 		if f.To != nil && f.To.Before(archiveTo) {
 			archiveTo = *f.To
 		}
