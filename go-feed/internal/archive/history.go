@@ -13,17 +13,29 @@ import (
 // PgTradeReader; older trades come from the archive Reader. Callers use the
 // persist.TradeReader interface and never need to know where a trade lives.
 //
-// Boundary: the split is the retention cutoff, now - retentionDays — the same
-// cutoff the retention pruner uses. Trades at/after the cutoff are served from
-// live; trades before it from the archive. Because retention is tuned to exceed
-// the archive-after age (ENC-658), everything older than the cutoff has already
-// been rolled to the archive, so the split has no gap and no double-counting.
+// Boundary: the split is the start of the day after the archive's newest day,
+// for trades and candles alike. The archiver moves whole UTC days out of the
+// live table (write the day-file, then delete that day), so the archive owns
+// every day up to and including its newest one and live owns everything after.
+// The split is read from the archive itself, never from a clock: a
+// clock-derived split (now - retentionDays) left the trades between it and the
+// archive's newest day in neither half (ENC-1922).
 type History struct {
 	persist.TradeReader // live reader; supplies the non-trade queries and the live QueryTrades
 
 	archive       *Reader
 	retentionDays int
-	now           func() time.Time
+}
+
+// split returns the instant at which live takes over from the archive: the
+// start of the day after the newest archived day. ok is false when nothing has
+// been archived yet, in which case every trade is still live.
+func (h *History) split() (time.Time, bool, error) {
+	_, archiveMax, ok, err := h.archive.Bounds()
+	if err != nil || !ok {
+		return time.Time{}, false, err
+	}
+	return archiveMax.AddDate(0, 0, 1), true, nil
 }
 
 // NewHistory wraps a live persist.TradeReader with archive fallthrough. A nil or
@@ -34,7 +46,6 @@ func NewHistory(live persist.TradeReader, archive *Reader, retentionDays int) *H
 		TradeReader:   live,
 		archive:       archive,
 		retentionDays: retentionDays,
-		now:           time.Now,
 	}
 }
 
