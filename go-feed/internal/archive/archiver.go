@@ -72,8 +72,7 @@ func (a *Archiver) cycle(ctx context.Context) {
 	// reach their day-file before anything else (ENC-1934).
 	if !cursor.IsZero() {
 		if err := a.sweepStragglers(ctx, cursor); err != nil {
-			log.Printf("trade archiver: stragglers: %v", err)
-			return
+			log.Printf("trade archiver: late trades: %v", err)
 		}
 	}
 
@@ -114,32 +113,36 @@ func (a *Archiver) cycle(ctx context.Context) {
 	a.rotate()
 }
 
-// sweepStragglers archives every live trade older than the cursor, one day at
-// a time, merging each into its existing day-file. Each pass removes that day's
-// stragglers from the live table, so the loop ends.
+// sweepStragglers archives every live trade older than the cursor, merging each
+// day's into its existing day-file. It walks forward one day at a time and
+// visits each day at most once per call, so trades still arriving cannot keep
+// it going. A day it cannot merge (an unreadable day-file, say) is logged and
+// skipped, so one bad day does not stop the rest of the cycle; its trades stay
+// live and are retried next cycle. Only a database error ends the sweep early.
 func (a *Archiver) sweepStragglers(ctx context.Context, cursor time.Time) error {
+	var from time.Time // zero: no lower bound yet
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		var oldest *time.Time
 		if err := a.pool.QueryRow(ctx,
-			`SELECT min(executed_at) FROM trades WHERE executed_at < $1`, cursor).Scan(&oldest); err != nil {
+			`SELECT min(executed_at) FROM trades WHERE executed_at >= $1 AND executed_at < $2`,
+			from, cursor).Scan(&oldest); err != nil {
 			return fmt.Errorf("min straggler: %w", err)
 		}
 		if oldest == nil {
 			return nil
 		}
 		day := dayUTC(*oldest)
+		from = day.AddDate(0, 0, 1)
 		n, err := a.archiveDay(ctx, day, nil)
 		if err != nil {
-			return fmt.Errorf("archive %s: %w", day.Format("2006-01-02"), err)
+			log.Printf("trade archiver: late trades for %s left live: %v", day.Format("2006-01-02"), err)
+			continue
 		}
-		log.Printf("trade archiver: merged %d late trades into %s", n, day.Format("2006-01-02"))
-		if n == 0 {
-			// The rows seen by min() were gone by the time the day was read
-			// (another writer). Nothing to do; avoid spinning.
-			return nil
+		if n > 0 {
+			log.Printf("trade archiver: merged %d late trades into %s", n, day.Format("2006-01-02"))
 		}
 	}
 }

@@ -354,3 +354,117 @@ func TestArchiverWriteThenReadRoundTrip(t *testing.T) {
 		_ = entries // trades/ subdir is expected; just ensure no panics
 	}
 }
+
+// TestUnreadableDayFileDoesNotStallArchiving: a late trade for a day whose file
+// cannot be read stays live (nothing is lost, the file is left alone), while
+// other days' late trades are merged and the forward pass still runs.
+func TestUnreadableDayFileDoesNotStallArchiving(t *testing.T) {
+	pool := newArchiveTestPool(t)
+	ctx := context.Background()
+	if _, err := pool.Exec(ctx, `TRUNCATE trades; TRUNCATE sim_state;`); err != nil {
+		t.Fatalf("truncate: %v", err)
+	}
+	now := time.Now().UTC()
+	d1 := dayUTC(now.AddDate(0, 0, -6))
+	d2 := d1.AddDate(0, 0, 1)
+	insertTrade(t, pool, 1, 1, "NEXO", d1.Add(time.Hour))
+	insertTrade(t, pool, 2, 1, "NEXO", d2.Add(time.Hour))
+
+	dir := t.TempDir()
+	a := New(pool, dir, 4, 6, 24*4) // archives d1 and d2 only
+	a.cycle(ctx)
+	if got := liveMatchNumbers(t, pool); len(got) != 0 {
+		t.Fatalf("live = %v, want []", got)
+	}
+
+	bad := filepath.Join(dir, "trades", d1.Format("2006/01/02")+fileExt)
+	if err := os.WriteFile(bad, []byte("not gzip"), 0o644); err != nil {
+		t.Fatalf("corrupt: %v", err)
+	}
+	insertTrade(t, pool, 11, 1, "NEXO", d1.Add(2*time.Hour)) // late, unreadable day
+	insertTrade(t, pool, 12, 1, "NEXO", d2.Add(2*time.Hour)) // late, good day
+	d3 := d2.AddDate(0, 0, 1)
+	insertTrade(t, pool, 3, 1, "NEXO", d3.Add(time.Hour)) // due once maxAge shrinks
+	a.maxAge = 24 * time.Hour
+	a.cycle(ctx)
+
+	if got := liveMatchNumbers(t, pool); !eqSeq(got, []int64{11}) {
+		t.Fatalf("live = %v, want [11]", got)
+	}
+	if got := archivedDay(t, dir, d2); !eqSeq(got, []int64{2, 12}) {
+		t.Fatalf("d2 file = %v, want [2 12]", got)
+	}
+	if got := archivedDay(t, dir, d3); !eqSeq(got, []int64{3}) {
+		t.Fatalf("d3 file = %v, want [3]", got)
+	}
+	if b, _ := os.ReadFile(bad); string(b) != "not gzip" {
+		t.Fatalf("unreadable day-file was changed")
+	}
+}
+
+// TestSweepEndsWhileTradesKeepArriving: with the cursor ahead of the newest
+// trades (a negative ARCHIVE_AFTER_HOURS puts it at tomorrow), every new trade
+// is late. The sweep must still end each cycle, and no trade may be lost.
+func TestSweepEndsWhileTradesKeepArriving(t *testing.T) {
+	pool := newArchiveTestPool(t)
+	ctx := context.Background()
+	if _, err := pool.Exec(ctx, `TRUNCATE trades; TRUNCATE sim_state;`); err != nil {
+		t.Fatalf("truncate: %v", err)
+	}
+	insertTrade(t, pool, 1, 1, "NEXO", time.Now().UTC())
+	dir := t.TempDir()
+	a := New(pool, dir, 4, 6, -48)
+	a.cycle(ctx) // cursor is now beyond today
+
+	stop := make(chan struct{})
+	done := make(chan int64)
+	go func() {
+		mn := int64(100)
+		for {
+			select {
+			case <-stop:
+				done <- mn - 100
+				return
+			default:
+			}
+			if _, err := pool.Exec(ctx,
+				`INSERT INTO trades (match_number, symbol_locate, ticker, price, shares, aggressor, executed_at)
+				 VALUES ($1,1,'NEXO',100,10,'B',$2)`, mn, time.Now().UTC()); err == nil {
+				mn++
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}()
+
+	cctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	for i := 0; i < 3; i++ {
+		a.cycle(cctx)
+	}
+	if cctx.Err() != nil {
+		t.Fatalf("cycles did not finish while trades kept arriving")
+	}
+	close(stop)
+	inserted := <-done
+	a.cycle(ctx) // fold in whatever arrived after the last sweep
+
+	if n := countTrades(t, pool); n != 0 {
+		t.Fatalf("live = %d trades after the final sweep, want 0", n)
+	}
+	days, err := NewCatalog(dir).Days()
+	if err != nil {
+		t.Fatalf("Days: %v", err)
+	}
+	seen := map[int64]bool{}
+	for _, d := range days {
+		for _, mn := range archivedDay(t, dir, d.Date) {
+			if seen[mn] {
+				t.Fatalf("trade %d archived twice", mn)
+			}
+			seen[mn] = true
+		}
+	}
+	if want := int(inserted) + 1; len(seen) != want {
+		t.Fatalf("archived %d trades, want %d", len(seen), want)
+	}
+}
