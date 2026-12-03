@@ -92,13 +92,11 @@ func eqSeq(a, b []int64) bool {
 	return true
 }
 
-// historyFixture builds a History with fixed now (2026-06-20T12:00Z), retention
-// 2 days (cutoff 2026-06-18T12:00Z), two live trades after the cutoff, and three
-// archived trades before it.
+// historyFixture builds a History whose archive's newest day is 2026-06-16 (so
+// the live/archive split is 2026-06-17T00:00Z), two live trades after the split,
+// and three archived trades before it.
 func historyFixture(t *testing.T) (*History, *fakeLive) {
 	t.Helper()
-	now := time.Date(2026, 6, 20, 12, 0, 0, 0, time.UTC)
-
 	live := &fakeLive{trades: []persist.Trade{
 		tr(101, time.Date(2026, 6, 20, 10, 0, 0, 0, time.UTC)),
 		tr(100, time.Date(2026, 6, 19, 10, 0, 0, 0, time.UTC)),
@@ -114,7 +112,6 @@ func historyFixture(t *testing.T) (*History, *fakeLive) {
 	)
 
 	h := NewHistory(live, NewReader(NewCatalog(dir)), 2)
-	h.now = func() time.Time { return now }
 	return h, live
 }
 
@@ -127,10 +124,10 @@ func TestHistoryLiveOnly(t *testing.T) {
 	if !eqSeq(mnSeq(got), []int64{101, 100}) {
 		t.Errorf("live-only page = %v, want [101 100]", mnSeq(got))
 	}
-	// Live query was bounded at the cutoff.
-	cutoff := time.Date(2026, 6, 18, 12, 0, 0, 0, time.UTC)
-	if live.lastFrom == nil || !live.lastFrom.Equal(cutoff) {
-		t.Errorf("live From = %v, want cutoff %v", live.lastFrom, cutoff)
+	// Live query was bounded at the split: the day after the newest archived day.
+	split := time.Date(2026, 6, 17, 0, 0, 0, 0, time.UTC)
+	if live.lastFrom == nil || !live.lastFrom.Equal(split) {
+		t.Errorf("live From = %v, want split %v", live.lastFrom, split)
 	}
 }
 
@@ -148,7 +145,7 @@ func TestHistoryFallthroughMerge(t *testing.T) {
 
 func TestHistoryArchiveOnly(t *testing.T) {
 	h, live := historyFixture(t)
-	to := time.Date(2026, 6, 17, 0, 0, 0, 0, time.UTC) // entirely before the cutoff
+	to := time.Date(2026, 6, 16, 23, 0, 0, 0, time.UTC) // entirely before the split (06-17T00:00Z)
 	got, err := h.QueryTrades(context.Background(), persist.TradeFilter{SymbolLocate: 1, To: &to, Limit: 2})
 	if err != nil {
 		t.Fatalf("QueryTrades: %v", err)
@@ -170,6 +167,78 @@ func TestHistoryOffsetAcrossBoundary(t *testing.T) {
 	// Full newest-first sequence is [101 100 51 50 40]; offset 1, limit 3.
 	if !eqSeq(mnSeq(got), []int64{100, 51, 50}) {
 		t.Errorf("offset page = %v, want [100 51 50]", mnSeq(got))
+	}
+}
+
+// TestHistoryNoHoleAtArchiveBoundary reproduces the production layout: the
+// archiver has rolled whole UTC days up to and including 2026-06-18 out of the
+// live table (ARCHIVE_AFTER_HOURS=24 at 2026-06-20T12:00Z), while retention is 2
+// days (now - 2d = 2026-06-18T12:00Z). The trades on 2026-06-18 after 12:00 live
+// only in the archive. Every trade must come back exactly once.
+func TestHistoryNoHoleAtArchiveBoundary(t *testing.T) {
+	live := &fakeLive{trades: []persist.Trade{
+		tr(301, time.Date(2026, 6, 20, 10, 0, 0, 0, time.UTC)),
+		tr(300, time.Date(2026, 6, 19, 0, 0, 0, 0, time.UTC)), // first instant live owns
+	}}
+	dir := t.TempDir()
+	writeArchiveFixture(t, dir, "2026/06/18", false,
+		doc(200, 1, "NEXO", time.Date(2026, 6, 18, 10, 0, 0, 0, time.UTC)),
+		doc(201, 1, "NEXO", time.Date(2026, 6, 18, 15, 0, 0, 0, time.UTC)),
+		doc(202, 1, "NEXO", time.Date(2026, 6, 18, 23, 59, 59, 999999999, time.UTC)),
+	)
+	writeArchiveFixture(t, dir, "2026/06/17", false,
+		doc(100, 1, "NEXO", time.Date(2026, 6, 17, 12, 0, 0, 0, time.UTC)),
+	)
+	h := NewHistory(live, NewReader(NewCatalog(dir)), 2)
+
+	want := []int64{301, 300, 202, 201, 200, 100}
+	got, err := h.QueryTrades(context.Background(), persist.TradeFilter{SymbolLocate: 1, Limit: 100})
+	if err != nil {
+		t.Fatalf("QueryTrades: %v", err)
+	}
+	if !eqSeq(mnSeq(got), want) {
+		t.Errorf("unbounded page = %v, want %v", mnSeq(got), want)
+	}
+
+	// Page through one trade at a time: still every trade exactly once.
+	var paged []int64
+	for off := 0; off < len(want)+1; off++ {
+		p, err := h.QueryTrades(context.Background(), persist.TradeFilter{SymbolLocate: 1, Limit: 1, Offset: off})
+		if err != nil {
+			t.Fatalf("QueryTrades offset %d: %v", off, err)
+		}
+		paged = append(paged, mnSeq(p)...)
+	}
+	if !eqSeq(paged, want) {
+		t.Errorf("paged = %v, want %v", paged, want)
+	}
+
+	// A window straddling the boundary.
+	from := time.Date(2026, 6, 18, 12, 0, 0, 0, time.UTC)
+	to := time.Date(2026, 6, 19, 12, 0, 0, 0, time.UTC)
+	got, err = h.QueryTrades(context.Background(), persist.TradeFilter{SymbolLocate: 1, From: &from, To: &to, Limit: 100})
+	if err != nil {
+		t.Fatalf("QueryTrades window: %v", err)
+	}
+	if !eqSeq(mnSeq(got), []int64{300, 202, 201}) {
+		t.Errorf("window page = %v, want [300 202 201]", mnSeq(got))
+	}
+}
+
+// TestHistoryEnabledButEmptyArchive: archiving on but nothing archived yet means
+// every trade is still live, so the live reader is queried unbounded below.
+func TestHistoryEnabledButEmptyArchive(t *testing.T) {
+	live := &fakeLive{trades: []persist.Trade{
+		tr(2, time.Date(2026, 6, 20, 10, 0, 0, 0, time.UTC)),
+		tr(1, time.Date(2026, 6, 10, 10, 0, 0, 0, time.UTC)),
+	}}
+	h := NewHistory(live, NewReader(NewCatalog(t.TempDir())), 2)
+	got, err := h.QueryTrades(context.Background(), persist.TradeFilter{SymbolLocate: 1, Limit: 10})
+	if err != nil {
+		t.Fatalf("QueryTrades: %v", err)
+	}
+	if !eqSeq(mnSeq(got), []int64{2, 1}) {
+		t.Errorf("page = %v, want [2 1]", mnSeq(got))
 	}
 }
 

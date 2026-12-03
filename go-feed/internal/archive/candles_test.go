@@ -90,7 +90,6 @@ func TestHistoryCandlesMerge(t *testing.T) {
 	}}
 
 	h := NewHistory(live, NewReader(NewCatalog(dir)), 2)
-	h.now = func() time.Time { return time.Date(2026, 6, 20, 12, 0, 0, 0, time.UTC) }
 
 	got, err := h.QueryCandles(context.Background(), persist.CandleFilter{SymbolLocate: 1, Interval: "1m", Limit: 100})
 	if err != nil {
