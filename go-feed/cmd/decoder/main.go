@@ -188,6 +188,8 @@ func decodeMessage(body []byte) {
 		decodeOrderReplace(body)
 	case 'P':
 		decodeTrade(body)
+	case 'G':
+		decodeBookSnapshot(body)
 	default:
 		fmt.Printf("UNKNOWN  type=%c (0x%02x) len=%d\n", msgType, msgType, len(body))
 	}
@@ -409,6 +411,28 @@ func decodeTrade(b []byte) {
 
 	fmt.Printf("TRADE    %s  locate=%-3d  stock=%-8s  ref=%-10d  %4s  %5d @ %s  match=%d\n",
 		fmtTimestamp(ts), locate, stock, orderRef, fmtSide(side), shares, fmtPrice4(price), matchNum)
+}
+
+// Book Snapshot (extension): 21 bytes + 17 per order
+func decodeBookSnapshot(b []byte) {
+	if len(b) < 21 {
+		fmt.Printf("BOOK     truncated (%d bytes)\n", len(b))
+		return
+	}
+	locate := binary.BigEndian.Uint16(b[1:3])
+	ts := readTimestamp(b[5:11])
+	stock := readStock(b[11:19])
+	n := int(binary.BigEndian.Uint16(b[19:21]))
+	if len(b) < 21+17*n {
+		fmt.Printf("BOOK     truncated (%d bytes for %d orders)\n", len(b), n)
+		return
+	}
+	fmt.Printf("BOOK     %s  locate=%-3d  stock=%-8s  orders=%d\n", fmtTimestamp(ts), locate, stock, n)
+	for i := 0; i < n; i++ {
+		p := b[21+17*i:]
+		fmt.Printf("           ref=%-10d  %4s  %5d @ %s\n", binary.BigEndian.Uint64(p[0:8]),
+			fmtSide(p[8]), binary.BigEndian.Uint32(p[9:13]), fmtPrice4(binary.BigEndian.Uint32(p[13:17])))
+	}
 }
 
 // --- Hex dump ---

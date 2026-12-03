@@ -16,7 +16,20 @@ const (
 	MsgOrderDelete        MsgType = 'D'
 	MsgOrderReplace       MsgType = 'U'
 	MsgTrade              MsgType = 'P'
+
+	// MsgBookSnapshot is an extension to ITCH 5.0 (which has no 'G'): every
+	// order resting on one symbol's book, sent only to a client that asked for
+	// it (the "book" control action). See BookSnapshot.
+	MsgBookSnapshot MsgType = 'G'
 )
+
+// BookOrder is one resting order in a book snapshot.
+type BookOrder struct {
+	OrderRef uint64
+	Side     byte // 'B' or 'S'
+	Shares   int32
+	Price    float64
+}
 
 // System event codes.
 const (
@@ -58,6 +71,11 @@ type Message struct {
 	TradingState byte // for trading action
 	Reserved     byte
 
+	// Orders is a book snapshot's resting orders (MsgBookSnapshot only): bids
+	// best price first, then asks best price first, each price level oldest
+	// (highest time priority) first — the order a consumer's book holds them in.
+	Orders []BookOrder
+
 	// Stock Directory fields
 	MarketCategory      byte
 	FinancialStatus     byte
@@ -93,6 +111,15 @@ type Message struct {
 // it is the plain 12-byte ITCH system event.
 func SessionStart() Message {
 	return Message{Type: MsgSystemEvent, EventCode: EventStartOfMessages}
+}
+
+// BookSnapshot returns an unstamped book snapshot for one symbol. The stream
+// clock stamps it like any other message, and that timestamp is its stream
+// point: the snapshot is the book after every message on the stream before it
+// and before every message after it, so a consumer replaces its book for
+// stockLocate with orders and applies the live messages that follow.
+func BookSnapshot(stockLocate uint16, stock string, orders []BookOrder) Message {
+	return Message{Type: MsgBookSnapshot, StockLocate: stockLocate, Stock: stock, Orders: orders}
 }
 
 // IsSessionStart reports whether m is a session-start message.

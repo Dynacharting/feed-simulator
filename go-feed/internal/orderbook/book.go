@@ -3,6 +3,8 @@ package orderbook
 import (
 	"sort"
 	"sync"
+
+	"github.com/ndrandal/feed-simulator/go-feed/internal/itch"
 )
 
 const (
@@ -215,6 +217,28 @@ func (b *Book) AllOrders() []*Order {
 		orders = append(orders, o)
 	}
 	return orders
+}
+
+// RestingOrders returns a copy of every resting order, taken under one lock:
+// bids best price first, then asks best price first, each level oldest
+// (highest time priority) first.
+func (b *Book) RestingOrders() []itch.BookOrder {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	out := make([]itch.BookOrder, 0, len(b.orderMap))
+	for _, side := range [][]PriceLevel{b.Bids, b.Asks} {
+		for _, lvl := range side {
+			for _, o := range lvl.Orders {
+				out = append(out, itch.BookOrder{
+					OrderRef: o.ID,
+					Side:     byte(o.Side),
+					Shares:   o.Shares,
+					Price:    o.Price,
+				})
+			}
+		}
+	}
+	return out
 }
 
 // OrderCount returns the total number of orders in the book.

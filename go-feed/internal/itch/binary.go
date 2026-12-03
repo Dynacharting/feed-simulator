@@ -33,6 +33,11 @@ func EncodeBinary(m *Message) []byte {
 		body = encodeOrderReplace(m)
 	case MsgTrade:
 		body = encodeTrade(m)
+	case MsgBookSnapshot:
+		body = encodeBookSnapshot(m)
+		if body == nil {
+			return nil
+		}
 	default:
 		return nil
 	}
@@ -225,5 +230,32 @@ func encodeTrade(m *Message) []byte {
 	copy(buf[24:32], stock[:])
 	binary.BigEndian.PutUint32(buf[32:36], Price4(m.Price))
 	binary.BigEndian.PutUint64(buf[36:44], m.MatchNumber)
+	return buf
+}
+
+// Book Snapshot — extension, not ITCH 5.0 (21 + 17 bytes per order)
+// Type(1) + StockLocate(2) + TrackingNum(2) + Timestamp(6) + Stock(8) +
+// OrderCount(2), then per order: OrderRef(8) + Side(1) + Shares(4) + Price(4).
+// Returns nil when the snapshot does not fit one length-prefixed frame.
+func encodeBookSnapshot(m *Message) []byte {
+	const head, per = 21, 17
+	if len(m.Orders) > (0xFFFF-head)/per {
+		return nil
+	}
+	buf := make([]byte, head+per*len(m.Orders))
+	buf[0] = byte(m.Type)
+	binary.BigEndian.PutUint16(buf[1:3], m.StockLocate)
+	binary.BigEndian.PutUint16(buf[3:5], m.TrackingNum)
+	putTimestamp(buf[5:11], m.Timestamp)
+	stock := PadStock(m.Stock)
+	copy(buf[11:19], stock[:])
+	binary.BigEndian.PutUint16(buf[19:21], uint16(len(m.Orders)))
+	for i, o := range m.Orders {
+		p := buf[head+per*i:]
+		binary.BigEndian.PutUint64(p[0:8], o.OrderRef)
+		p[8] = o.Side
+		binary.BigEndian.PutUint32(p[9:13], uint32(o.Shares))
+		binary.BigEndian.PutUint32(p[13:17], Price4(o.Price))
+	}
 	return buf
 }

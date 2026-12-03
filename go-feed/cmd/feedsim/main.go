@@ -92,6 +92,9 @@ func main() {
 
 	// Session manager
 	mgr := session.NewManager(syms, cfg.SendBufferSize)
+	for _, s := range syms {
+		mgr.SetBookSource(s.LocateCode, books[s.LocateCode].Book().RestingOrders)
+	}
 
 	// Trade persistence workers
 	tradeCh := make(chan tradeRecord, 4096)
@@ -182,13 +185,13 @@ func symbolRunner(ctx context.Context, sym symbol.Symbol, market *engine.MarketE
 				numActions = 1
 			}
 
-			msgs := sim.Step(price, numActions)
-
-			// Enqueue trades for persistence
-			enqueueTrades(tradeCh, sym.LocateCode, msgs)
-
-			// Broadcast to subscribed clients
-			mgr.Broadcast(sym.LocateCode, sym.Ticker, msgs)
+			// Change the book and broadcast the change as one step, so a book
+			// request never sees the one without the other.
+			mgr.Publish(sym.LocateCode, sym.Ticker, func() []itch.Message {
+				msgs := sim.Step(price, numActions)
+				enqueueTrades(tradeCh, sym.LocateCode, msgs)
+				return msgs
+			})
 		}
 	}
 }
@@ -229,14 +232,12 @@ func stressRunner(ctx context.Context, sym symbol.Symbol, market *engine.MarketE
 		// Tick price
 		price := market.Tick(sym.LocateCode)
 
-		// Order book actions
-		msgs := sim.Step(price, numActions)
-
-		// Enqueue trades for persistence
-		enqueueTrades(tradeCh, sym.LocateCode, msgs)
-
-		// Broadcast
-		mgr.Broadcast(sym.LocateCode, sym.Ticker, msgs)
+		// Order book actions, broadcast as one step with the book change
+		mgr.Publish(sym.LocateCode, sym.Ticker, func() []itch.Message {
+			msgs := sim.Step(price, numActions)
+			enqueueTrades(tradeCh, sym.LocateCode, msgs)
+			return msgs
+		})
 
 		// Send system event for burst starts
 		if ctrl.Phase() == engine.PhaseBurst && ctrl.Intensity() > 0.9 {
