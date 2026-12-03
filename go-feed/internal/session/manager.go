@@ -27,13 +27,29 @@ type Manager struct {
 	// message that counts from it.
 	seqMu sync.Mutex
 	clock *itch.Clock
+
+	// books holds, per locate, what a book request reads and the lock that
+	// ties the book to the stream. Fixed at construction; never mutated after.
+	books map[uint16]*symbolBook
+}
+
+// symbolBook is one symbol's book as the stream sees it. mu is held across
+// every change to the book and the broadcast of the messages describing it
+// (Publish), and across a book snapshot (RequestBook), so a snapshot never
+// contains a change whose messages are not yet on the stream before it.
+type symbolBook struct {
+	mu     sync.Mutex
+	ticker string
+	source func() []itch.BookOrder // nil until SetBookSource
 }
 
 // NewManager creates a session manager.
 func NewManager(syms []symbol.Symbol, bufferSize int) *Manager {
 	byTicker := make(map[string]uint16, len(syms))
+	books := make(map[uint16]*symbolBook, len(syms))
 	for _, s := range syms {
 		byTicker[s.Ticker] = s.LocateCode
+		books[s.LocateCode] = &symbolBook{ticker: s.Ticker}
 	}
 	return &Manager{
 		clients:    make(map[uint64]*Client),
@@ -41,7 +57,78 @@ func NewManager(syms []symbol.Symbol, bufferSize int) *Manager {
 		byTicker:   byTicker,
 		bufferSize: bufferSize,
 		clock:      itch.NewClock(),
+		books:      books,
 	}
+}
+
+// SetBookSource makes locate's book available to book requests. source must
+// return every resting order in priority order (orderbook.Book.RestingOrders)
+// and must only ever be changed inside Publish for that locate. A locate with
+// no source answers a book request with nothing.
+func (m *Manager) SetBookSource(locate uint16, source func() []itch.BookOrder) {
+	if b := m.books[locate]; b != nil {
+		b.mu.Lock()
+		b.source = source
+		b.mu.Unlock()
+	}
+}
+
+// Publish runs step, which changes locate's book and returns the messages
+// describing the change, and broadcasts them — atomically with respect to a
+// book request for locate. Every change to a book a client can request must go
+// through Publish; a change made outside it can surface in a snapshot before
+// its messages reach the stream.
+func (m *Manager) Publish(locate uint16, stock string, step func() []itch.Message) {
+	b := m.books[locate]
+	if b == nil {
+		m.Broadcast(locate, stock, step())
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	m.Broadcast(locate, stock, step())
+}
+
+// RequestBook sends c, for each of locates it is subscribed to, a book
+// snapshot: every resting order, stamped by the stream clock at the point in
+// c's stream where it holds. Every message for that symbol enqueued for c
+// before the snapshot is already reflected in it, and every one after it
+// applies on top of it. Locates c is not subscribed to are skipped — the live
+// messages that keep a snapshot current would never reach it — and their
+// tickers are returned.
+//
+// The snapshot is one message. Like the session date, it is never dropped: if
+// it cannot be queued, c is disconnected with a close reason rather than left
+// applying live messages to orders it was never sent.
+func (m *Manager) RequestBook(c *Client, locates []uint16) (skipped []string) {
+	for _, loc := range locates {
+		b := m.books[loc]
+		if b == nil {
+			continue
+		}
+		if !m.sendBook(c, loc, b) {
+			skipped = append(skipped, b.ticker)
+		}
+	}
+	return skipped
+}
+
+// sendBook sends one snapshot; it reports false if c is not subscribed to loc.
+func (m *Manager) sendBook(c *Client, loc uint16, b *symbolBook) bool {
+	b.mu.Lock() // no Publish for loc is between its book change and broadcast
+	defer b.mu.Unlock()
+	m.seqMu.Lock() // nothing else is stamped or enqueued meanwhile
+	defer m.seqMu.Unlock()
+
+	if !c.IsSubscribed(loc) {
+		return false
+	}
+	var orders []itch.BookOrder
+	if b.source != nil {
+		orders = b.source()
+	}
+	m.sendStamped(c, []itch.Message{itch.BookSnapshot(loc, b.ticker, orders)})
+	return true
 }
 
 // Register adds a new client. Returns the client for further use.
@@ -213,16 +300,24 @@ func (m *Manager) sendStamped(c *Client, msgs []itch.Message) {
 		out = append(out, msgs[start:]...)
 		m.mu.RUnlock()
 	}
-	// Each session start is sent on its own so a failure to enqueue one can be
-	// told apart from a dropped directory entry.
+	// Each session start and book snapshot is sent on its own so a failure to
+	// enqueue one can be told apart from a dropped directory entry.
 	f := c.Format()
 	start := 0
 	for i := range out {
-		if !itch.IsSessionStart(&out[i]) {
+		var ok bool
+		switch {
+		case itch.IsSessionStart(&out[i]):
+			sendFrames(c, (&encoded{msgs: out[start:i]}).frames(f))
+			ok = sendDateFrames(c, (&encoded{msgs: out[i : i+1]}).frames(f))
+		case out[i].Type == itch.MsgBookSnapshot:
+			sendFrames(c, (&encoded{msgs: out[start:i]}).frames(f))
+			ok = sendRequiredFrames(c, (&encoded{msgs: out[i : i+1]}).frames(f),
+				"book snapshot could not be encoded", bookDropReason)
+		default:
 			continue
 		}
-		sendFrames(c, (&encoded{msgs: out[start:i]}).frames(f))
-		if !sendDateFrames(c, (&encoded{msgs: out[i : i+1]}).frames(f)) {
+		if !ok {
 			return
 		}
 		start = i + 1
@@ -262,20 +357,32 @@ const dateDropReason = "session date not delivered: send buffer full; reconnect 
 //
 // A date that encoded to no frame at all is treated as not delivered too.
 func sendDateFrames(c *Client, frames [][]byte) bool {
+	return sendRequiredFrames(c, frames, "session date could not be encoded", dateDropReason)
+}
+
+// bookDropReason is the close reason a client is given when a book snapshot it
+// asked for could not be queued. It fits a WebSocket close frame (≤123 bytes).
+const bookDropReason = "book snapshot not delivered: send buffer full; reconnect and resubscribe"
+
+// sendRequiredFrames enqueues a message c cannot do without (a session date, a
+// book snapshot). If it encoded to nothing or cannot be queued, c is
+// disconnected with the matching reason, and false is returned.
+func sendRequiredFrames(c *Client, frames [][]byte, encodeReason, dropReason string) bool {
 	if len(frames) == 0 {
-		dateNotDelivered(c, "session date could not be encoded")
+		dateNotDelivered(c, encodeReason)
 		return false
 	}
 	for _, data := range frames {
 		if !c.Send(data) {
-			dateNotDelivered(c, dateDropReason)
+			dateNotDelivered(c, dropReason)
 			return false
 		}
 	}
 	return true
 }
 
-// dateNotDelivered disconnects c, which is missing its session date. A client
+// dateNotDelivered disconnects c, which is missing its session date or a book
+// snapshot it asked for. A client
 // that is already closed (its write pump failed and it awaits Unregister) is
 // left alone: its buffer was not the problem and it receives nothing anyway.
 func dateNotDelivered(c *Client, reason string) {

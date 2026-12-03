@@ -3,6 +3,8 @@ package orderbook
 import (
 	"sort"
 	"sync"
+
+	"github.com/ndrandal/feed-simulator/go-feed/internal/itch"
 )
 
 const (
