@@ -433,12 +433,13 @@ func TestSweepEndsWhileTradesKeepArriving(t *testing.T) {
 				return
 			default:
 			}
+			// 50 trades per commit: a commit is slow, and the sweep has to
+			// find new trades on every pass for this test to mean anything.
 			if _, err := pool.Exec(ctx,
 				`INSERT INTO trades (match_number, symbol_locate, ticker, price, shares, aggressor, executed_at)
-				 VALUES ($1,1,'NEXO',100,10,'B',$2)`, mn, time.Now().UTC()); err == nil {
-				mn++
+				 SELECT g, 1, 'NEXO', 100, 10, 'B', now() FROM generate_series($1::bigint, $1::bigint + 49) g`, mn); err == nil {
+				mn += 50
 			}
-			time.Sleep(time.Millisecond)
 		}
 	}()
 
