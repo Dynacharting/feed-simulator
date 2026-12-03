@@ -3,6 +3,7 @@ package archive
 import (
 	"context"
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -100,8 +101,8 @@ func TestRetentionNeverDeletesUnarchivedTrades(t *testing.T) {
 		t.Fatalf("after prune with no cursor, live = %v, want [1 9]", got)
 	}
 
-	// Cursor at the start of dayA: days before it are archived, dayA is not.
-	// A trade before the cursor goes; the unarchived aged trade stays.
+	// Cursor at the start of dayA. A live trade before the cursor is a straggler:
+	// the archiver deletes what it archives, so it is not archived and must stay.
 	a := New(pool, t.TempDir(), 4, 6, 24)
 	if err := upsertCursor(ctx, pool, dayA); err != nil {
 		t.Fatalf("cursor: %v", err)
@@ -110,11 +111,11 @@ func TestRetentionNeverDeletesUnarchivedTrades(t *testing.T) {
 	if _, err := persist.PruneBefore(ctx, pool, cutoff, true); err != nil {
 		t.Fatalf("prune: %v", err)
 	}
-	if got := liveMatchNumbers(t, pool); !eqSeq(got, []int64{1, 9}) {
-		t.Fatalf("after prune held at cursor, live = %v, want [1 9]", got)
+	if got := liveMatchNumbers(t, pool); !eqSeq(got, []int64{0, 1, 9}) {
+		t.Fatalf("after prune with a cursor, live = %v, want [0 1 9]", got)
 	}
 
-	// The archiver now saves dayA: the aged trade reaches the archive.
+	// The archiver now saves the straggler's day and dayA: both reach the archive.
 	a.cycle(ctx)
 	if got := liveMatchNumbers(t, pool); !eqSeq(got, []int64{9}) {
 		t.Fatalf("after archive, live = %v, want [9]", got)
@@ -123,8 +124,119 @@ func TestRetentionNeverDeletesUnarchivedTrades(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Read: %v", err)
 	}
-	if !eqSeq(mnSeq(got), []int64{1}) {
-		t.Fatalf("archived = %v, want [1]", mnSeq(got))
+	if !eqSeq(mnSeq(got), []int64{1, 0}) {
+		t.Fatalf("archived = %v, want [1 0]", mnSeq(got))
+	}
+}
+
+// archivedDay returns the match numbers in a day-file, in file order.
+func archivedDay(t *testing.T, dir string, day time.Time) []int64 {
+	t.Helper()
+	it, err := openDayFile(filepath.Join(dir, "trades", day.Format("2006/01/02")+fileExt))
+	if err != nil {
+		t.Fatalf("open day-file: %v", err)
+	}
+	defer it.close()
+	var out []int64
+	for {
+		d, ok, err := it.next()
+		if err != nil {
+			t.Fatalf("read day-file: %v", err)
+		}
+		if !ok {
+			return out
+		}
+		out = append(out, d.MatchNumber)
+	}
+}
+
+// TestLateTradeIntoArchivedDayIsMergedNotLost: a trade that commits into a day
+// after that day was archived is merged into the existing day-file, in time
+// order, and then served by History exactly once. Retention never touches it.
+func TestLateTradeIntoArchivedDayIsMergedNotLost(t *testing.T) {
+	pool := newArchiveTestPool(t)
+	ctx := context.Background()
+	if _, err := pool.Exec(ctx, `TRUNCATE trades; TRUNCATE sim_state;`); err != nil {
+		t.Fatalf("truncate: %v", err)
+	}
+	now := time.Now().UTC()
+	day := dayUTC(now.AddDate(0, 0, -5))
+	insertTrade(t, pool, 1, 1, "NEXO", day.Add(1*time.Hour))
+	insertTrade(t, pool, 3, 1, "NEXO", day.Add(3*time.Hour))
+	insertTrade(t, pool, 9, 1, "NEXO", now)
+
+	dir := t.TempDir()
+	a := New(pool, dir, 4, 6, 24)
+	a.cycle(ctx)
+	if got := archivedDay(t, dir, day); !eqSeq(got, []int64{1, 3}) {
+		t.Fatalf("day-file = %v, want [1 3]", got)
+	}
+
+	insertTrade(t, pool, 2, 1, "NEXO", day.Add(2*time.Hour)) // late
+	if _, err := persist.PruneBefore(ctx, pool, now, true); err != nil {
+		t.Fatalf("prune: %v", err)
+	}
+	if got := liveMatchNumbers(t, pool); !eqSeq(got, []int64{2, 9}) {
+		t.Fatalf("after prune, live = %v, want [2 9]", got)
+	}
+
+	a.cycle(ctx)
+	if got := archivedDay(t, dir, day); !eqSeq(got, []int64{1, 2, 3}) {
+		t.Fatalf("day-file = %v, want [1 2 3]", got)
+	}
+	if got := liveMatchNumbers(t, pool); !eqSeq(got, []int64{9}) {
+		t.Fatalf("live = %v, want [9]", got)
+	}
+	h := NewHistory(persist.NewPgTradeReader(pool), NewReader(NewCatalog(dir)), 2)
+	trades, err := h.QueryTrades(ctx, persist.TradeFilter{SymbolLocate: 1, Limit: 100})
+	if err != nil {
+		t.Fatalf("QueryTrades: %v", err)
+	}
+	if !eqSeq(mnSeq(trades), []int64{9, 3, 2, 1}) {
+		t.Fatalf("trades = %v, want [9 3 2 1]", mnSeq(trades))
+	}
+}
+
+// TestRerunOfArchivedDayKeepsItsFile: when the forward pass re-runs a day that
+// already has a file (the cursor was lost, or an earlier delete rolled back and
+// left the rows live), the file keeps every trade it had, once.
+func TestRerunOfArchivedDayKeepsItsFile(t *testing.T) {
+	pool := newArchiveTestPool(t)
+	ctx := context.Background()
+	if _, err := pool.Exec(ctx, `TRUNCATE trades; TRUNCATE sim_state;`); err != nil {
+		t.Fatalf("truncate: %v", err)
+	}
+	now := time.Now().UTC()
+	day := dayUTC(now.AddDate(0, 0, -5))
+	insertTrade(t, pool, 1, 1, "NEXO", day.Add(1*time.Hour))
+	insertTrade(t, pool, 3, 1, "NEXO", day.Add(3*time.Hour))
+
+	dir := t.TempDir()
+	a := New(pool, dir, 4, 6, 24)
+	a.cycle(ctx)
+
+	// Cursor lost, then a late trade into the archived day.
+	if _, err := pool.Exec(ctx, `TRUNCATE sim_state`); err != nil {
+		t.Fatalf("truncate sim_state: %v", err)
+	}
+	insertTrade(t, pool, 2, 1, "NEXO", day.Add(2*time.Hour))
+	a.cycle(ctx)
+	if got := archivedDay(t, dir, day); !eqSeq(got, []int64{1, 2, 3}) {
+		t.Fatalf("after re-run with cursor lost, day-file = %v, want [1 2 3]", got)
+	}
+
+	// Rolled-back delete: the rows are live again while already in the file.
+	insertTrade(t, pool, 1, 1, "NEXO", day.Add(1*time.Hour))
+	insertTrade(t, pool, 3, 1, "NEXO", day.Add(3*time.Hour))
+	if _, err := pool.Exec(ctx, `TRUNCATE sim_state`); err != nil {
+		t.Fatalf("truncate sim_state: %v", err)
+	}
+	a.cycle(ctx)
+	if got := archivedDay(t, dir, day); !eqSeq(got, []int64{1, 2, 3}) {
+		t.Fatalf("after re-run of live rows already archived, day-file = %v, want [1 2 3]", got)
+	}
+	if n := countTrades(t, pool); n != 0 {
+		t.Fatalf("live = %d trades, want 0", n)
 	}
 }
 
