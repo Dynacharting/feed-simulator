@@ -256,3 +256,64 @@ func TestHistoryPassthroughWhenArchiveDisabled(t *testing.T) {
 		t.Errorf("passthrough page = %v, want [2 1]", mnSeq(got))
 	}
 }
+
+// TestHistoryKeepForeverStillReadsArchive: TRADE_RETENTION_DAYS=0 (keep forever)
+// with archiving on. Retention never prunes, but the archiver still moves whole
+// days out of the live table, so the live table holds only the days after the
+// archive's newest day. Every trade and every candle must come back exactly
+// once — archived history may not vanish because retention is 0 (ENC-1934).
+func TestHistoryKeepForeverStillReadsArchive(t *testing.T) {
+	live := &fakeLive{
+		trades: []persist.Trade{
+			tr(101, time.Date(2026, 6, 20, 10, 0, 0, 0, time.UTC)),
+			tr(100, time.Date(2026, 6, 19, 10, 0, 0, 0, time.UTC)),
+		},
+		candles: []persist.Candle{
+			{Bucket: time.Date(2026, 6, 20, 10, 0, 0, 0, time.UTC), Open: 100, High: 100, Low: 100, Close: 100, Volume: 10, Count: 1},
+			{Bucket: time.Date(2026, 6, 19, 10, 0, 0, 0, time.UTC), Open: 100, High: 100, Low: 100, Close: 100, Volume: 10, Count: 1},
+		},
+	}
+	dir := t.TempDir()
+	writeArchiveFixture(t, dir, "2026/06/16", false,
+		doc(50, 1, "NEXO", time.Date(2026, 6, 16, 10, 0, 0, 0, time.UTC)),
+		doc(51, 1, "NEXO", time.Date(2026, 6, 16, 11, 0, 0, 0, time.UTC)),
+	)
+	writeArchiveFixture(t, dir, "2026/06/15", false,
+		doc(40, 1, "NEXO", time.Date(2026, 6, 15, 9, 0, 0, 0, time.UTC)),
+	)
+	h := NewHistory(live, NewReader(NewCatalog(dir)), 0) // 0 = keep forever
+
+	ctx := context.Background()
+	got, err := h.QueryTrades(ctx, persist.TradeFilter{SymbolLocate: 1, Limit: 100})
+	if err != nil {
+		t.Fatalf("QueryTrades: %v", err)
+	}
+	if want := []int64{101, 100, 51, 50, 40}; !eqSeq(mnSeq(got), want) {
+		t.Errorf("trades = %v, want %v", mnSeq(got), want)
+	}
+
+	candles, err := h.QueryCandles(ctx, persist.CandleFilter{SymbolLocate: 1, Interval: "1h", Limit: 100})
+	if err != nil {
+		t.Fatalf("QueryCandles: %v", err)
+	}
+	wantBuckets := []time.Time{
+		time.Date(2026, 6, 20, 10, 0, 0, 0, time.UTC),
+		time.Date(2026, 6, 19, 10, 0, 0, 0, time.UTC),
+		time.Date(2026, 6, 16, 11, 0, 0, 0, time.UTC),
+		time.Date(2026, 6, 16, 10, 0, 0, 0, time.UTC),
+		time.Date(2026, 6, 15, 9, 0, 0, 0, time.UTC),
+	}
+	if len(candles) != len(wantBuckets) {
+		t.Fatalf("candles = %d bars %+v, want %d", len(candles), candles, len(wantBuckets))
+	}
+	var count int64
+	for i, c := range candles {
+		if !c.Bucket.Equal(wantBuckets[i]) {
+			t.Errorf("candle[%d].Bucket = %v, want %v", i, c.Bucket, wantBuckets[i])
+		}
+		count += c.Count
+	}
+	if count != 5 {
+		t.Errorf("candle trade count = %d, want 5 (every trade exactly once)", count)
+	}
+}
