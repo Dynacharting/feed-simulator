@@ -411,7 +411,13 @@ func TestSweepEndsWhileTradesKeepArriving(t *testing.T) {
 	if _, err := pool.Exec(ctx, `TRUNCATE trades; TRUNCATE sim_state;`); err != nil {
 		t.Fatalf("truncate: %v", err)
 	}
-	insertTrade(t, pool, 1, 1, "NEXO", time.Now().UTC())
+	// A big day, so each sweep pass takes long enough for new trades to arrive.
+	if _, err := pool.Exec(ctx,
+		`INSERT INTO trades (match_number, symbol_locate, ticker, price, shares, aggressor, executed_at)
+		 SELECT g, 1, 'NEXO', 100, 10, 'B', now() - g * interval '1 microsecond'
+		 FROM generate_series(1, 20000) g`); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
 	dir := t.TempDir()
 	a := New(pool, dir, 4, 6, -48)
 	a.cycle(ctx) // cursor is now beyond today
@@ -419,23 +425,25 @@ func TestSweepEndsWhileTradesKeepArriving(t *testing.T) {
 	stop := make(chan struct{})
 	done := make(chan int64)
 	go func() {
-		mn := int64(100)
+		mn := int64(1_000_000)
 		for {
 			select {
 			case <-stop:
-				done <- mn - 100
+				done <- mn - 1_000_000
 				return
 			default:
 			}
+			// 50 trades per commit: a commit is slow, and the sweep has to
+			// find new trades on every pass for this test to mean anything.
 			if _, err := pool.Exec(ctx,
 				`INSERT INTO trades (match_number, symbol_locate, ticker, price, shares, aggressor, executed_at)
-				 VALUES ($1,1,'NEXO',100,10,'B',$2)`, mn, time.Now().UTC()); err == nil {
-				mn++
+				 SELECT g, 1, 'NEXO', 100, 10, 'B', now() FROM generate_series($1::bigint, $1::bigint + 49) g`, mn); err == nil {
+				mn += 50
 			}
-			time.Sleep(time.Millisecond)
 		}
 	}()
 
+	time.Sleep(200 * time.Millisecond) // let late trades start arriving
 	cctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	for i := 0; i < 3; i++ {
@@ -446,6 +454,7 @@ func TestSweepEndsWhileTradesKeepArriving(t *testing.T) {
 	}
 	close(stop)
 	inserted := <-done
+	t.Logf("inserted %d trades during the cycles", inserted)
 	a.cycle(ctx) // fold in whatever arrived after the last sweep
 
 	if n := countTrades(t, pool); n != 0 {
@@ -464,7 +473,7 @@ func TestSweepEndsWhileTradesKeepArriving(t *testing.T) {
 			seen[mn] = true
 		}
 	}
-	if want := int(inserted) + 1; len(seen) != want {
+	if want := int(inserted) + 20000; len(seen) != want {
 		t.Fatalf("archived %d trades, want %d", len(seen), want)
 	}
 }

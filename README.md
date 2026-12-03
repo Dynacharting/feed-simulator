@@ -506,26 +506,28 @@ Because `to` is inclusive, each page repeats the boundary trade, so drop it by `
 
 When `ARCHIVE_DIR` is unset, trades older than the retention window are deleted from PostgreSQL
 (see [Storage budget](#storage-budget)). When it is set, retention deletes nothing, and an archiver
-moves whole UTC days from the live table to disk instead (`go-feed/internal/archive/archiver.go:62-145`):
+moves whole UTC days from the live table to disk instead (`go-feed/internal/archive/archiver.go:62-148`):
 
 - **It archives whole days** that ended more than `ARCHIVE_AFTER_HOURS` ago. A cursor in
   `sim_state` records the first day it has not archived yet.
 - **Each day becomes one file**, `ARCHIVE_DIR/trades/YYYY/MM/DD.jsonl.gz`, of gzipped NDJSON in
-  time order. The file is written to a temporary name and then renamed into place (`archiver.go:383-436`).
+  time order. The file is written to a temporary name and then renamed into place (`archiver.go:386-439`).
 - **A file is never replaced, only extended.** If the day already has a file, the new file is
-  the time-ordered merge of the old file and the live rows, each match number once (`archiver.go:228-307`).
+  the time-ordered merge of the old file and the live rows, each match number once (`archiver.go:231-310`).
 - **A trade leaves the live table only in the transaction that archived it.** Reading the day,
   deleting it and moving the cursor share one `REPEATABLE READ` transaction, so the delete removes
   exactly the rows that went into the file, and the cursor moves only if the delete commits
-  (`archiver.go:170-226`).
+  (`archiver.go:173-229`).
 - **Late trades are folded in.** A trade can commit into a day after that day was archived (its
   `executed_at` is stamped when it is written, `go-feed/internal/persist/snapshot.go:254-262`).
-  Each run first merges every live trade older than the cursor into its day's file (`archiver.go:117-145`). Until
-  that run, such a trade is in the live table but behind the history split below, so the API does
-  not return it.
+  Each run first merges every live trade older than the cursor into its day's file, visiting each
+  day once (`archiver.go:116-148`). Until that run, such a trade is in the live table but behind
+  the history split below, so the API does not return it. If a day's file cannot be read, that
+  day's late trades stay live, the error is logged, and the file is left as it is; the rest of the
+  run goes on, and the day is retried on the next run.
 - **It runs** at startup and then every `ARCHIVE_INTERVAL_HOURS` (`archiver.go:42-60`).
 - **It rotates.** It deletes the oldest day-files while the archive exceeds `ARCHIVE_MAX_GB`
-  (`archiver.go:481-522`). This is the only way archived trades are lost.
+  (`archiver.go:484-525`). This is the only way archived trades are lost.
 
 `ARCHIVE_DIR` is empty by default, and then nothing is archived
 (`go-feed/cmd/feedsim/main.go:122-126`).
@@ -603,7 +605,7 @@ no migration tool. The DDL is in `go-feed/internal/persist/schema.go`:
   each time.
 - **`trades`**: the trade log, keyed by `match_number`. Indexed on `(symbol_locate, executed_at)`.
 - **`sim_state`**: key/value rows: the generator state, the counters and the archiver's cursor
-  (`go-feed/internal/archive/archiver.go:438-479`).
+  (`go-feed/internal/archive/archiver.go:441-482`).
 
 ### Storage budget
 
@@ -643,7 +645,8 @@ archived. The size log and high-water warning keep running (`go-feed/internal/pe
   that is up to 54 hours after the day's start, longer than the 48 hours retention alone would
   keep. `TRADE_RETENTION_DAYS` has no effect on it.
 - **If the archiver stops working**, the live table grows past the budget rather than lose
-  trades; the size log and high-water warning show it.
+  trades; the size log and high-water warning show it. A forward-pass day that fails (for
+  example, a re-run day whose existing file is unreadable) stops each run at that day.
 
 ---
 
