@@ -155,8 +155,9 @@ func (h *History) HistoryMeta(ctx context.Context) (Meta, error) {
 }
 
 // QueryTrades returns trades for one symbol newest-first, spanning the live/cold
-// boundary as needed. Limit/offset apply to the merged sequence. When the page
-// is satisfied entirely from live, the archive is not touched.
+// boundary as needed. Limit/offset apply to the merged sequence. The split is
+// found from the archive catalog (a directory walk, no file decoded); archived
+// day-files are read only when live does not fill the page.
 func (h *History) QueryTrades(ctx context.Context, f persist.TradeFilter) ([]persist.Trade, error) {
 	if !h.archiveActive() {
 		return h.TradeReader.QueryTrades(ctx, f)
