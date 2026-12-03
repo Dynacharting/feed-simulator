@@ -131,6 +131,24 @@ func msgToMap(m *Message) map[string]any {
 			"price":       formatPrice(m.Price),
 			"matchNumber": m.MatchNumber,
 		}
+
+	case MsgBookSnapshot:
+		orders := make([]map[string]any, len(m.Orders))
+		for i, o := range m.Orders {
+			orders[i] = map[string]any{
+				"orderRef": o.OrderRef,
+				"side":     string([]byte{o.Side}),
+				"shares":   o.Shares,
+				"price":    formatPrice(o.Price),
+			}
+		}
+		return map[string]any{
+			"type":        "book_snapshot",
+			"timestamp":   m.Timestamp,
+			"stockLocate": m.StockLocate,
+			"stock":       strings.TrimSpace(m.Stock),
+			"orders":      orders,
+		}
 	}
 	return nil
 }
