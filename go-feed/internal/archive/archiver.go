@@ -129,8 +129,18 @@ func (a *Archiver) startDay(ctx context.Context, cursor time.Time) (time.Time, b
 // day-file (written atomically via a temp file + rename), then deletes that
 // range from the live table. Rows are streamed straight to the gzip writer, so
 // neither the day nor the window is materialized in memory. Returns the count.
+//
+// The read and the delete run in one REPEATABLE READ transaction, so the delete
+// removes exactly the rows the day-file was written from: a trade committed
+// into that range after the read is not in the file and stays live (ENC-1934).
 func (a *Archiver) archiveDay(ctx context.Context, day, next time.Time) (int, error) {
-	rows, err := a.pool.Query(ctx,
+	tx, err := a.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead})
+	if err != nil {
+		return 0, fmt.Errorf("begin: %w", err)
+	}
+	defer tx.Rollback(ctx) // no-op after Commit
+
+	rows, err := tx.Query(ctx,
 		`SELECT match_number, symbol_locate, ticker, price, shares, aggressor, executed_at
 		 FROM trades
 		 WHERE executed_at >= $1 AND executed_at < $2
@@ -256,7 +266,7 @@ type tradeDoc struct {
 func (a *Archiver) loadCursor(ctx context.Context) (time.Time, error) {
 	var t time.Time
 	err := a.pool.QueryRow(ctx,
-		`SELECT value_time FROM sim_state WHERE key = 'archive_cursor'`).Scan(&t)
+		`SELECT value_time FROM sim_state WHERE key = $1`, persist.ArchiveCursorKey).Scan(&t)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return time.Time{}, nil
