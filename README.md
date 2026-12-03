@@ -89,8 +89,9 @@ Each control message is one JSON text frame of at most 4096 bytes
   (`go-feed/internal/session/client.go:81-105`).
 - **Bad input is ignored.** An unparseable message, an unknown action and an unknown format are
   logged and dropped (`go-feed/internal/session/handler.go:70-74,128-133`).
-- **Ping and timeout.** The server pings every 30 s and drops a connection that sends nothing for
-  60 s, pongs included (`go-feed/internal/session/handler.go:15-16,55-59,204-208`).
+- **Ping and timeout.** The server pings every 30 s and drops a connection that sends no pong
+  for 60 s. Only a pong extends the deadline; control messages do not
+  (`go-feed/internal/session/handler.go:15-16,55-59,204-208`).
 
 ### Framing
 
@@ -313,9 +314,9 @@ What this model does **not** do:
   - **Blended shock.** The 0.6/0.4 blend of two independent normals has a standard deviation of
     about 0.72, not 1.
   - **Rounding.** Rounding to the tick discards any step smaller than half a tick, instead of
-    accumulating it. Low-priced, low-multiplier symbols therefore often step without moving. For
+    accumulating it. Low-priced, low-multiplier symbols are therefore close to frozen. For
     example, BIOS (55.25, multiplier 0.5) has a per-step standard deviation of about $0.0014,
-    against a half-tick of $0.005.
+    against a half-tick of $0.005 (about 3.7σ). Its price changes on roughly 0.02% of steps.
 
 ### Order book
 
@@ -365,12 +366,14 @@ At most one iceberg and one large order are active per symbol at a time
 
 | Regime | Default rate / step | ≈ per ordinary symbol | Wire signature |
 |--------|--------------------|---------------------|----------------|
-| Sweep | `0.002` | one per 50 s | One aggressor takes the whole best level and then the front order of 1-3 more levels: 2, 3 or 4 levels with probability 65/25/10%. The result is a run of `order_executed` on one side, at ≥ 2 prices, sharing one timestamp, with consecutive match numbers. At least one level is always left behind, so a side is never emptied. Levels holding an iceberg or large order are not swept (`regimes.go:199-263`) |
-| Iceberg | `0.001` | one per 100 s | Two displayed slices of 200-500 shares join the touch, improving it by a tick when the spread allows. They are backed by a hidden reserve of about 4x the level's displayed size. While the level is the touch, an aggressor trades against it on about 60% of steps. Each slice executed away is reloaded with a new `add_order` at the same price in the same batch. The iceberg is retired (slices pulled) if it loses the touch or after 200 steps (`regimes.go:282-434`) |
+| Sweep | `0.002` | one per 50 s | One aggressor reaches 2, 3 or 4 levels; it aims for those with probability 65/25/10%. It takes every order on each level before the last, and part or all of the front order on the last level. The result is a run of `order_executed` on one side, at ≥ 2 prices, sharing one timestamp, with consecutive match numbers. It stops short at a level holding an iceberg or large order, and it always leaves one more level standing behind the last, so a side is never emptied. If fewer than 2 levels qualify on either side, there is no sweep (`regimes.go:199-266`) |
+| Iceberg | `0.001` (start, while none is active) | at most one per 100 s | Two displayed slices of 200-500 shares join the touch, improving it by a tick when the spread allows. They are backed by a hidden reserve of about 4x the level's displayed size. While the level is the touch, an aggressor trades against it on about 60% of steps. Each slice executed away is reloaded with a new `add_order` at the same price in the same batch. It ends in one of three ways: it loses the touch, it reaches 200 steps (both pull the slices), or its reserve runs out, which leaves the last slices resting as ordinary orders (`regimes.go:282-430`) |
 | Fleeting | `0.004` | one per 25 s | A burst of 2-6 adds, each 1-3 ticks from the engine price on one side, and every one deleted (`order_delete`) within the same batch (`regimes.go:436-475`) |
-| Large order | `0.001` | one per 100 s | One order of 8 000-25 000 shares joins the touch and rests 30-150 steps. Then, with even odds, it is either pulled (`order_delete`) or traded away by aggressive chunks of 1 000-5 000 shares that take everything ahead of it. If that has not finished within 100 steps, the rest is pulled. Chunks reach only 3 levels deep. Ordinary flow can also fill it meanwhile (`regimes.go:478-560`) |
+| Large order | `0.001` (start, while none is active) | at most one per 100 s | One order of 8 000-25 000 shares joins the touch and rests 30-150 steps. Then, with even odds, it is either pulled (`order_delete`) or traded away by aggressive chunks of 1 000-5 000 shares that take everything ahead of it. If that has not finished within 100 steps, the rest is pulled. Chunks reach only 3 levels deep. Ordinary flow can also fill it meanwhile (`regimes.go:478-560`) |
 
-The ≈-per-symbol column is the rate times 10 steps per second. Regime state is not in the
+The ≈-per-symbol column is the rate times 10 steps per second. For iceberg and large order it is
+an upper bound, because neither can start while one is already running
+(`regimes.go:112-123`). Regime state is not in the
 persisted snapshot. After a restart, the orders a regime placed rest on as ordinary orders.
 
 ### BLITZ
@@ -391,12 +394,13 @@ next phase:
 
 | Phase | Chosen when intensity | Lasts | Step interval (default) | Actions per step |
 |---|---|---|---|---|
-| calm | < 0.3 | 30-120 s | 10-50 ms | 1-2 |
-| active | 0.3 - 0.7 | 10-60 s | 2-10 ms | 3-5 |
-| burst | ≥ 0.7 | 5-30 s | 1-2 ms | 5-10 |
+| calm | < 0.3 | 30-120 s | 10-50 ms | 1 (2 only at intensity 1.0) |
+| active | 0.3 - 0.7 | 10-60 s | 2-10 ms | 3-4 (5 only at intensity 1.0) |
+| burst | ≥ 0.7 | 5-30 s | 1 ms in practice | 5-9 (10 only at intensity 1.0) |
 
 Within a phase, higher intensity means a shorter interval and more actions
-(`go-feed/internal/engine/stress.go:118-139`). The interval bounds are the `-stress-*` flags
+(`go-feed/internal/engine/stress.go:118-139`). Both are truncated to integers. With the default
+1-2 ms burst bounds, any intensity above 0 truncates to 1 ms. The interval bounds are the `-stress-*` flags
 (`go-feed/internal/config/config.go:74-79`). The controller logs its phase every 5 s
 (`go-feed/cmd/feedsim/main.go:222-227`). For the `"Q"` marker it sends during bursts, see
 [Message types](#message-types).
@@ -423,8 +427,12 @@ The seed fixes where the generator starts, not what the feed emits.
 
 ## REST API
 
-Every response is JSON. Errors are `{"error": "<message>"}` with an HTTP status
-(`go-feed/internal/api/api.go:67-77`).
+The routes below answer JSON. Their errors are `{"error": "<message>"}` with an HTTP status
+(`go-feed/internal/api/api.go:67-77`). Three responses are not JSON:
+
+- A CORS `OPTIONS` preflight gets an empty 204 (`go-feed/cmd/feedsim/main.go:262-264`).
+- An unknown path gets Go `ServeMux`'s plain-text 404.
+- A wrong method gets Go `ServeMux`'s plain-text 405.
 
 | Endpoint | Returns |
 |----------|-------------|
@@ -454,18 +462,18 @@ Some fields need care:
 | `offset` | trades | 0 | Negative floors at 0 (`handlers.go:161,181`) |
 | `from`, `to` | trades, candles | none | RFC3339. Both ends are **inclusive** (`queries.go:153-154,237-238`) |
 | `interval` | candles | `1m` | `1m`, `5m`, `15m`, `1h`, `4h`, `1d`; anything else is 400 (`queries.go:113-125`, `handlers.go:201-207`) |
-| `before` | candles | none | RFC3339. Only buckets starting strictly before it (`queries.go:239`) |
+| `before` | candles | none | RFC3339. Meant for the `X-Next-Cursor` value (see below) |
 | `fill` | candles | none | `zero` emits zero-volume bars for empty buckets. Empty or `none` skips gaps. Anything else is 400 (`go-feed/internal/api/api.go:158-170`) |
 
 A malformed `limit`, `offset`, `from`, `to` or `before` is a 400, not ignored
-(`go-feed/internal/api/api.go:143-185`). Two exceptions:
+(`go-feed/internal/api/api.go:143-185`). Exceptions:
 
 - **The trades endpoint never reads `interval`, `before` or `fill`,** so it ignores them.
 - **The candles endpoint ignores `offset`.**
 - **Any error while computing candles returns 400**, database errors included
   (`handlers.go:245-247`).
 
-**The trades `{ticker}`** may be one symbol, a comma-separated list (`NEXO,ACME`), or `*`
+**The trades `{ticker}`** may be one symbol, a comma-separated list (`NEXO,VALT`), or `*`
 (`go-feed/internal/api/api.go:100-141`).
 
 - An unknown ticker in a list is a 404, and a list with no tickers is a 400.
@@ -599,9 +607,19 @@ The constants `BytesPerTradeEstimate` (150) and `TradesPerSecEstimate` (75) in `
 are not read by the running server. With those values, 2 days is about 1.81 GiB, roughly 90% of
 the budget. So the default of 2 does not follow from them; measure your own.
 
-With archiving on, keep `TRADE_RETENTION_DAYS × 24` above `ARCHIVE_AFTER_HOURS`. Retention and
-the archiver run independently, and nothing makes the archiver go first. A day that ages past
-retention before the archiver reaches it is deleted without being archived.
+**Retention can delete trades before they are archived.** Retention and the archiver run
+independently, and nothing makes the archiver go first. Trades that age past retention before the
+archiver reaches their day are deleted without being archived.
+
+- **When retention reaches a day.** Retention starts deleting day *D* at *D* + `TRADE_RETENTION_DAYS`,
+  hourly (`retention.go:109-113`).
+- **When the archiver reaches it.** The archiver takes day *D* only once *D*'s end is
+  `ARCHIVE_AFTER_HOURS` old (`go-feed/internal/archive/archiver.go:71,82`). Because it runs every
+  `ARCHIVE_INTERVAL_HOURS`, that can be up to that interval later still.
+- **The condition for nothing to be lost:**
+  `TRADE_RETENTION_DAYS × 24 ≥ 24 + ARCHIVE_AFTER_HOURS + ARCHIVE_INTERVAL_HOURS`.
+- **The defaults do not meet it:** 48 < 24 + 24 + 6. So with archiving on at the defaults, as in
+  `docker-compose.yml`, the earliest hours of each day can be pruned before that day is archived.
 
 ---
 
