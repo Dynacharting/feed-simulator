@@ -117,7 +117,7 @@ func main() {
 	log.Println("started persistence snapshotter")
 
 	// Start trade retention pruner
-	go persist.RunRetention(ctx, store, cfg.TradeRetentionDays)
+	go persist.RunRetention(ctx, store, cfg.TradeRetentionDays, cfg.ArchiveDir != "")
 
 	// Start trade archiver (opt-in)
 	if cfg.ArchiveDir != "" {
