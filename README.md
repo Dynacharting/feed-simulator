@@ -512,7 +512,11 @@ UTC days to disk (`go-feed/internal/archive/archiver.go:60-188`):
 - **Each day becomes one file**, `ARCHIVE_DIR/trades/YYYY/MM/DD.jsonl.gz`, of gzipped NDJSON. The
   file is written to a temporary name and then renamed into place
   (`go-feed/internal/archive/archiver.go:190-239`).
-- **The day is deleted from the live table** once its file is written.
+- **The day is deleted from the live table** once its file is written. The read and the delete
+  share one `REPEATABLE READ` transaction, so the delete removes exactly the rows that went into
+  the file; it rolls back if the counts differ (`go-feed/internal/archive/archiver.go:ARCHIVEDAY`).
+- **It records a cursor**, the start of the first day not yet archived, in `sim_state` after each
+  day. Retention reads it (see [Storage budget](#storage-budget)).
 - **It runs** at startup and then every `ARCHIVE_INTERVAL_HOURS`
   (`go-feed/internal/archive/archiver.go:41-58`).
 - **It rotates.** It deletes the oldest day-files while the archive exceeds `ARCHIVE_MAX_GB`
@@ -539,13 +543,15 @@ UTC days to disk (`go-feed/internal/archive/archiver.go:60-188`):
   archived yet, the request goes straight to SQL and `offset` is unbounded
   (`history.go:184-185`, `queries.go:156`).
 
-The archive is **not** consulted in three cases, and requests then read the live table only:
+The archive is **not** consulted in two cases, and requests then read the live table only:
 
 - `ARCHIVE_DIR` is unset.
 - Nothing has been archived yet.
-- `TRADE_RETENTION_DAYS` is `0`, keep forever (`history.go:52-54`). The archiver still runs and
-  still deletes the days it archives, so with retention `0` and an archive directory set,
-  archived trades become unreachable through the API.
+
+`TRADE_RETENTION_DAYS` does not decide whether the archive is read (`history.go:ACTIVE`). With
+`0`, keep forever, and an archive directory set, retention never deletes anything, the archiver
+still moves whole days to disk, and those days are served from the archive. Nothing is lost
+except by `ARCHIVE_MAX_GB` rotation.
 
 **Multi-symbol and `*` trade queries are live-only.** `History` does not override
 `QueryTradesMulti` (`history.go:23-24`, `queries.go:190-198`), so archived days are silently
@@ -624,19 +630,19 @@ The constants `BytesPerTradeEstimate` (150) and `TradesPerSecEstimate` (75) in `
 are not read by the running server. With those values, 2 days is about 1.81 GiB, roughly 90% of
 the budget. So the default of 2 does not follow from them; measure your own.
 
-**Retention can delete trades before they are archived.** Retention and the archiver run
-independently, and nothing makes the archiver go first. Trades that age past retention before the
-archiver reaches their day are deleted without being archived.
+**With archiving on, retention never deletes a trade that is not archived.** Retention's delete
+is also bounded by the archiver's cursor, in the same statement: it removes only trades older than
+both *now − N days* and the start of the first unarchived day. Before the archiver has recorded a
+cursor, retention deletes nothing (`retention.go:PRUNE`).
 
-- **When retention reaches a day.** Retention starts deleting day *D* at *D* + `TRADE_RETENTION_DAYS`,
-  hourly (`retention.go:109-113`).
-- **When the archiver reaches it.** The archiver takes day *D* only once *D*'s end is
-  `ARCHIVE_AFTER_HOURS` old (`go-feed/internal/archive/archiver.go:71,82`). Because it runs every
-  `ARCHIVE_INTERVAL_HOURS`, that can be up to that interval later still.
-- **The condition for nothing to be lost:**
-  `TRADE_RETENTION_DAYS × 24 ≥ 24 + ARCHIVE_AFTER_HOURS + ARCHIVE_INTERVAL_HOURS`.
-- **The defaults do not meet it:** 48 < 24 + 24 + 6. So with archiving on at the defaults, as in
-  `docker-compose.yml`, the earliest hours of each day can be pruned before that day is archived.
+- **What this costs.** A day stays in the live table until the archiver takes it, which is
+  `ARCHIVE_AFTER_HOURS` after the day ends plus up to `ARCHIVE_INTERVAL_HOURS`. At the defaults
+  that is up to 54 hours after the day's start, longer than the 48 hours retention alone would
+  keep. If the archiver stops working, the live table grows past the budget rather than lose
+  trades; the size log and high-water warning above show it.
+- **In practice retention deletes nothing while archiving is on.** The archiver deletes each day
+  it archives, so the rows retention could remove are already gone. Retention matters when
+  `ARCHIVE_DIR` is unset.
 
 ---
 
