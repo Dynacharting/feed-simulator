@@ -166,15 +166,21 @@ func (a *Archiver) startDay(ctx context.Context, cursor time.Time) (time.Time, b
 	return dayUTC(*earliest), true, nil
 }
 
-// archiveDay streams all trades in [day, next) to a single gzipped NDJSON
-// day-file (written atomically via a temp file + rename), then deletes that
-// range from the live table. Rows are streamed straight to the gzip writer, so
-// neither the day nor the window is materialized in memory. Returns the count.
+// archiveDay moves the live trades of one UTC day into its gzipped NDJSON
+// day-file and returns how many live trades it moved.
 //
-// The read and the delete run in one REPEATABLE READ transaction, so the delete
-// removes exactly the rows the day-file was written from: a trade committed
-// into that range after the read is not in the file and stays live (ENC-1934).
-func (a *Archiver) archiveDay(ctx context.Context, day, next time.Time) (int, error) {
+//   - The day-file is never replaced, only extended: when one already exists,
+//     its records and the live rows are merged in time order into a new file,
+//     with a trade present in both written once (same match number). The new
+//     file is written to a temp name and renamed into place. Both inputs are
+//     streamed, so memory is bounded by the trades sharing one timestamp.
+//   - The read, the delete and (when advanceTo is non-nil) the cursor update
+//     run in one REPEATABLE READ transaction. The delete therefore removes
+//     exactly the rows that went into the file, and the cursor moves if and
+//     only if the delete commits. A trade committed into the day after the
+//     read stays live, behind the cursor, for sweepStragglers (ENC-1934).
+func (a *Archiver) archiveDay(ctx context.Context, day time.Time, advanceTo *time.Time) (int, error) {
+	next := day.AddDate(0, 0, 1)
 	tx, err := a.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead})
 	if err != nil {
 		return 0, fmt.Errorf("begin: %w", err)
@@ -185,66 +191,192 @@ func (a *Archiver) archiveDay(ctx context.Context, day, next time.Time) (int, er
 		`SELECT match_number, symbol_locate, ticker, price, shares, aggressor, executed_at
 		 FROM trades
 		 WHERE executed_at >= $1 AND executed_at < $2
-		 ORDER BY executed_at ASC`,
+		 ORDER BY executed_at ASC, match_number ASC`,
 		day, next)
 	if err != nil {
 		return 0, fmt.Errorf("query: %w", err)
 	}
-
-	var w *dayWriter
-	count := 0
-	for rows.Next() {
-		var d tradeDoc
-		if err := rows.Scan(&d.MatchNumber, &d.SymbolLocate, &d.Ticker, &d.Price, &d.Shares, &d.Aggressor, &d.ExecutedAt); err != nil {
-			rows.Close()
-			if w != nil {
-				w.abort()
-			}
-			return 0, fmt.Errorf("scan: %w", err)
-		}
-		if w == nil {
-			if w, err = newDayWriter(a.dir, day); err != nil {
-				rows.Close()
-				return 0, err
-			}
-		}
-		if err := w.encode(&d); err != nil {
-			rows.Close()
-			w.abort()
-			return 0, err
-		}
-		count++
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		if w != nil {
-			w.abort()
-		}
-		return 0, fmt.Errorf("iterate: %w", err)
-	}
+	live := &rowIter{rows: rows}
+	count, err := a.mergeDay(day, live)
 	rows.Close()
+	if err != nil {
+		return 0, err
+	}
 
-	if w == nil {
-		return 0, nil // no trades that day
+	if count > 0 {
+		tag, err := tx.Exec(ctx,
+			`DELETE FROM trades WHERE executed_at >= $1 AND executed_at < $2`, day, next)
+		if err != nil {
+			return 0, fmt.Errorf("delete archived range: %w", err)
+		}
+		if tag.RowsAffected() != int64(count) {
+			return 0, fmt.Errorf("delete archived range: deleted %d rows, archived %d; rolled back", tag.RowsAffected(), count)
+		}
+	}
+	if advanceTo != nil {
+		if err := upsertCursor(ctx, tx, *advanceTo); err != nil {
+			return 0, fmt.Errorf("save cursor: %w", err)
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return 0, fmt.Errorf("commit: %w", err)
+	}
+	return count, nil
+}
+
+// mergeDay writes day's file as the time-ordered union of its existing records
+// and live, and returns how many live rows were consumed. With no live rows the
+// existing file is left untouched.
+func (a *Archiver) mergeDay(day time.Time, live *rowIter) (int, error) {
+	b, bok, err := live.next()
+	if err != nil {
+		return 0, err
+	}
+	if !bok {
+		return 0, nil
+	}
+
+	w, err := newDayWriter(a.dir, day)
+	if err != nil {
+		return 0, err
+	}
+	old, err := openDayFile(w.finalPath)
+	if err != nil {
+		w.abort()
+		return 0, err
+	}
+	defer old.close()
+
+	count := 0
+	fail := func(err error) (int, error) { w.abort(); return 0, err }
+	a1, aok, err := old.next()
+	if err != nil {
+		return fail(err)
+	}
+	for aok || bok {
+		switch {
+		case aok && (!bok || a1.ExecutedAt.Before(b.ExecutedAt)):
+			if err := w.encode(&a1); err != nil {
+				return fail(err)
+			}
+			if a1, aok, err = old.next(); err != nil {
+				return fail(err)
+			}
+		case bok && (!aok || b.ExecutedAt.Before(a1.ExecutedAt)):
+			if err := w.encode(&b); err != nil {
+				return fail(err)
+			}
+			count++
+			if b, bok, err = live.next(); err != nil {
+				return fail(err)
+			}
+		default: // same instant in both: write each match number once
+			t := a1.ExecutedAt
+			group := map[int64]tradeDoc{}
+			for aok && a1.ExecutedAt.Equal(t) {
+				group[a1.MatchNumber] = a1
+				if a1, aok, err = old.next(); err != nil {
+					return fail(err)
+				}
+			}
+			for bok && b.ExecutedAt.Equal(t) {
+				group[b.MatchNumber] = b
+				count++
+				if b, bok, err = live.next(); err != nil {
+					return fail(err)
+				}
+			}
+			keys := make([]int64, 0, len(group))
+			for k := range group {
+				keys = append(keys, k)
+			}
+			sort.Slice(keys, func(i, j int) bool { return keys[i] < keys[j] })
+			for _, k := range keys {
+				d := group[k]
+				if err := w.encode(&d); err != nil {
+					return fail(err)
+				}
+			}
+		}
 	}
 	if err := w.commit(); err != nil {
 		return 0, err
 	}
-
-	tag, err := tx.Exec(ctx,
-		`DELETE FROM trades WHERE executed_at >= $1 AND executed_at < $2`, day, next)
-	if err != nil {
-		return 0, fmt.Errorf("delete archived range: %w", err)
-	}
-	if tag.RowsAffected() != int64(count) {
-		// The snapshot should make these equal; if not, keep every row live
-		// and let the next cycle rewrite the day.
-		return 0, fmt.Errorf("delete archived range: deleted %d rows, archived %d; rolled back", tag.RowsAffected(), count)
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return 0, fmt.Errorf("commit delete: %w", err)
-	}
 	return count, nil
+}
+
+// rowIter yields live trades from a query, in its order.
+type rowIter struct{ rows pgx.Rows }
+
+func (it *rowIter) next() (tradeDoc, bool, error) {
+	var d tradeDoc
+	if !it.rows.Next() {
+		if err := it.rows.Err(); err != nil {
+			return d, false, fmt.Errorf("iterate: %w", err)
+		}
+		return d, false, nil
+	}
+	if err := it.rows.Scan(&d.MatchNumber, &d.SymbolLocate, &d.Ticker, &d.Price, &d.Shares, &d.Aggressor, &d.ExecutedAt); err != nil {
+		return d, false, fmt.Errorf("scan: %w", err)
+	}
+	return d, true, nil
+}
+
+// fileIter yields the records of an existing day-file in file order (which is
+// time order). A missing file yields nothing.
+type fileIter struct {
+	file *os.File
+	gz   *gzip.Reader
+	sc   *bufio.Scanner
+	path string
+}
+
+func openDayFile(path string) (*fileIter, error) {
+	f, err := os.Open(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return &fileIter{}, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("open %s: %w", path, err)
+	}
+	gz, err := gzip.NewReader(f)
+	if err != nil {
+		f.Close()
+		return nil, fmt.Errorf("gunzip %s: %w", path, err)
+	}
+	sc := bufio.NewScanner(gz)
+	sc.Buffer(make([]byte, 0, 64*1024), maxLineBytes)
+	return &fileIter{file: f, gz: gz, sc: sc, path: path}, nil
+}
+
+func (it *fileIter) next() (tradeDoc, bool, error) {
+	var d tradeDoc
+	if it.sc == nil {
+		return d, false, nil
+	}
+	for it.sc.Scan() {
+		line := it.sc.Bytes()
+		if len(line) == 0 {
+			continue
+		}
+		if err := json.Unmarshal(line, &d); err != nil {
+			return d, false, fmt.Errorf("decode %s: %w", it.path, err)
+		}
+		return d, true, nil
+	}
+	if err := it.sc.Err(); err != nil {
+		return d, false, fmt.Errorf("scan %s: %w", it.path, err)
+	}
+	return d, false, nil
+}
+
+func (it *fileIter) close() {
+	if it.gz != nil {
+		it.gz.Close()
+	}
+	if it.file != nil {
+		it.file.Close()
+	}
 }
 
 // dayWriter streams trades to <dir>/trades/YYYY/MM/DD.jsonl.gz via a temp file
