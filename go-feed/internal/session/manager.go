@@ -369,23 +369,23 @@ const bookDropReason = "book snapshot not delivered: send buffer full; reconnect
 // disconnected with the matching reason, and false is returned.
 func sendRequiredFrames(c *Client, frames [][]byte, encodeReason, dropReason string) bool {
 	if len(frames) == 0 {
-		dateNotDelivered(c, encodeReason)
+		notDelivered(c, encodeReason)
 		return false
 	}
 	for _, data := range frames {
 		if !c.Send(data) {
-			dateNotDelivered(c, dropReason)
+			notDelivered(c, dropReason)
 			return false
 		}
 	}
 	return true
 }
 
-// dateNotDelivered disconnects c, which is missing its session date or a book
-// snapshot it asked for. A client
-// that is already closed (its write pump failed and it awaits Unregister) is
-// left alone: its buffer was not the problem and it receives nothing anyway.
-func dateNotDelivered(c *Client, reason string) {
+// notDelivered disconnects c, which is missing its session date or a book
+// snapshot it asked for. A client that is already closed (its write pump
+// failed and it awaits Unregister) is left alone: its buffer was not the
+// problem and it receives nothing anyway.
+func notDelivered(c *Client, reason string) {
 	select {
 	case <-c.Done():
 		return
