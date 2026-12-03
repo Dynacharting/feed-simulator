@@ -16,7 +16,6 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/ndrandal/feed-simulator/go-feed/internal/persist"
 )
 
 // Archiver periodically moves old trades from PostgreSQL to local gzipped NDJSON
@@ -436,6 +435,10 @@ func (w *dayWriter) abort() {
 	os.Remove(w.tmpPath)
 }
 
+// archiveCursorKey is the sim_state key holding the start of the first day the
+// forward pass has not archived yet.
+const archiveCursorKey = "archive_cursor"
+
 // tradeDoc mirrors the trades table row.
 type tradeDoc struct {
 	MatchNumber  int64     `json:"match_number"`
@@ -450,7 +453,7 @@ type tradeDoc struct {
 func (a *Archiver) loadCursor(ctx context.Context) (time.Time, error) {
 	var t time.Time
 	err := a.pool.QueryRow(ctx,
-		`SELECT value_time FROM sim_state WHERE key = $1`, persist.ArchiveCursorKey).Scan(&t)
+		`SELECT value_time FROM sim_state WHERE key = $1`, archiveCursorKey).Scan(&t)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return time.Time{}, nil
@@ -471,7 +474,7 @@ func upsertCursor(ctx context.Context, q execer, t time.Time) error {
 		`INSERT INTO sim_state (key, value_time, updated_at)
 		 VALUES ($1, $2, now())
 		 ON CONFLICT (key) DO UPDATE SET value_time = EXCLUDED.value_time, updated_at = EXCLUDED.updated_at`,
-		persist.ArchiveCursorKey, t)
+		archiveCursorKey, t)
 	return err
 }
 
